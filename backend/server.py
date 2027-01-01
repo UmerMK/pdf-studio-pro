@@ -658,6 +658,21 @@ def remove_similar_watermarks(sid: str, req: SimilarWatermarksReq):
         raise HTTPException(500, f"Similar watermark match failed: {exc}")
 
 
+@app.post("/api/doc/{sid}/watermarks/remove-adobe-spec")
+def remove_adobe_spec_watermarks(sid: str):
+    """Industry-standard lossless removal: /Artifact /Subtype /Watermark BDC..EMC, Form XObjects, OCGs."""
+    try:
+        session = engine.get_session(sid)
+        new_bytes, stats = layers_engine.remove_adobe_spec_watermarks(session.doc_bytes)
+        if stats["total_removed"] > 0:
+            session.push_state(new_bytes)
+        return {"stats": stats, "info": engine.get_document_info(sid)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"PDF-spec watermark removal failed: {exc}")
+
+
 # ---------------------------------------------------------------------------
 # Transparency Preservation Diagnostics, Side-by-Side Compare & Validation
 # ---------------------------------------------------------------------------

@@ -34,6 +34,10 @@
           <svg viewBox="0 0 24 24"><path d="M4 6h16M12 6v14M8 20h8"/></svg>
           <span>Add Text</span>
         </button>
+        <button class="tool-btn" data-tool="move" title="Drag any image, logo, or text directly on the PDF page with your mouse">
+          <svg viewBox="0 0 24 24"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/></svg>
+          <span>Move</span>
+        </button>
         <button class="tool-btn" data-tool="region" title="Drag around ANY object (even inside a picture) to Smart Erase, Crop, or Replace with QR">
           <svg viewBox="0 0 24 24"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4"/><rect x="8" y="8" width="8" height="8" stroke-dasharray="2 2"/></svg>
           <span>Region</span>
@@ -120,6 +124,7 @@
             <div class="overlay-layer" id="textOverlay"></div>
             <div class="overlay-layer" id="qrOverlay"></div>
             <div class="overlay-layer" id="watermarkOverlay"></div>
+            <div class="overlay-layer" id="layerHighlightOverlay"></div>
             <div class="selection-box hidden" id="drawBox"></div>
           </div>
         </div>
@@ -226,7 +231,7 @@
         <!-- TAB: Layers (Z-Order & Safe Move) -->
         <section class="tab-pane" id="tab-layers">
           <div class="pane-intro">
-            <p>True top-to-bottom <strong>Layers (Z-Order)</strong>. Move any logo, image, or text safely — or delete <em>only</em> an overlay above your logo without harming what's underneath or the background color.</p>
+            <p>True top-to-bottom <strong>Layers (Z-Order)</strong>. Click any layer to highlight it on the page, check multiple layers to move them together, or use the <strong>Move</strong> tool to drag directly with your mouse.</p>
             <div class="row-2">
               <div class="field" style="margin-bottom:0;">
                 <label for="moveStepPt">Move Step (pt)</label>
@@ -234,6 +239,16 @@
               </div>
               <div class="field" style="margin-bottom:0; display:flex; align-items:flex-end;">
                 <button class="btn btn-primary full btn-sm" id="refreshLayersBtn">Refresh Layers</button>
+              </div>
+            </div>
+            <div id="multiMoveBar" class="multi-move-bar hidden">
+              <span id="multiMoveLabel">0 selected</span>
+              <div class="multi-move-btns">
+                <button class="btn btn-ghost btn-sm" id="mmLeft">←</button>
+                <button class="btn btn-ghost btn-sm" id="mmRight">→</button>
+                <button class="btn btn-ghost btn-sm" id="mmUp">↑</button>
+                <button class="btn btn-ghost btn-sm" id="mmDown">↓</button>
+                <button class="btn btn-ghost btn-sm" id="mmClear">✕</button>
               </div>
             </div>
           </div>
@@ -367,6 +382,7 @@
           <div class="pane-intro">
             <p><strong>Smart Watermark Inspector</strong> analyzes PDF revision history (<code>%%EOF</code>), timestamps, font mismatch, rotation &amp; signatures — without touching normal body text.</p>
             <button class="btn btn-primary full" id="detectWatermarksBtn">🔍 Inspect All Pages &amp; Timeline</button>
+            <button class="btn btn-accent full" id="adobeSpecCleanBtn" style="margin-top:6px;" title="Lossless PDF-spec removal: /Artifact /Subtype /Watermark, Form XObjects & OCG layers (same method as Adobe Acrobat)">⚡ Lossless Clean (PDF Spec / Adobe Method)</button>
             <div class="wm-legend">
               <span><i style="background:#3b82f6"></i>Editor</span>
               <span><i style="background:#f59e0b"></i>User</span>

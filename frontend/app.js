@@ -28,6 +28,10 @@ const state = {
   detectedQRs: [],
   selectedQR: null, // detected QR object when replacing
   detectedWatermarks: [],
+  layers: [],
+  selectedLayerId: null,
+  multiSelectedLayerIds: new Set(),
+  dragLayerState: null,
 };
 
 // DOM Refs
@@ -41,6 +45,7 @@ const imageOverlay = $("imageOverlay");
 const textOverlay = $("textOverlay");
 const qrOverlay = $("qrOverlay");
 const watermarkOverlay = $("watermarkOverlay");
+const layerHighlightOverlay = $("layerHighlightOverlay");
 const drawBox = $("drawBox");
 const pagesList = $("pagesList");
 const pageCountPill = $("pageCountPill");
@@ -92,9 +97,14 @@ function setTool(tool) {
   document.querySelectorAll(".tool-btn[data-tool]").forEach((b) => {
     b.classList.toggle("active", b.dataset.tool === tool);
   });
-  pageWrapper.style.cursor = tool === "region" ? "crosshair" : "default";
+  pageWrapper.style.cursor = tool === "region" ? "crosshair" : tool === "move" ? "grab" : "default";
   if (tool === "qr") switchTab("qr");
   if (tool === "select") switchTab("edit");
+  if (tool === "move") {
+    switchTab("layers");
+    renderLayerHighlights();
+    toast("Click & drag any layer on the page with your mouse to move it!", "info");
+  }
   if (tool === "region") {
     switchTab("images");
     toast("Drag a box around ANY object (even inside a picture)!", "info");
@@ -1092,6 +1102,142 @@ async function removeWatermarkItem(wm, scope = "all") {
 // Layers (Z-Order, Overlap Awareness & Safe Move)
 // ---------------------------------------------------------------------------
 
+function updateMultiMoveBar() {
+  const n = state.multiSelectedLayerIds.size;
+  const bar = $("multiMoveBar");
+  bar.classList.toggle("hidden", n === 0);
+  $("multiMoveLabel").textContent = `${n} layer${n === 1 ? "" : "s"} selected`;
+}
+
+function renderLayerHighlights() {
+  layerHighlightOverlay.innerHTML = "";
+  const scaleX = pageImage.clientWidth / state.pageWidthPt;
+  const scaleY = pageImage.clientHeight / state.pageHeightPt;
+
+  const activeSet = new Set(state.multiSelectedLayerIds);
+  if (state.selectedLayerId) activeSet.add(state.selectedLayerId);
+
+  const toDraw =
+    state.tool === "move"
+      ? state.layers
+      : state.layers.filter((l) => activeSet.has(l.id));
+
+  for (const l of toDraw) {
+    const [x0, y0, x1, y1] = l.bbox;
+    const isSelected = activeSet.has(l.id);
+    const box = document.createElement("div");
+    box.className = "layer-highlight-box";
+    box.style.left = `${x0 * scaleX}px`;
+    box.style.top = `${y0 * scaleY}px`;
+    box.style.width = `${Math.max(12, (x1 - x0) * scaleX)}px`;
+    box.style.height = `${Math.max(12, (y1 - y0) * scaleY)}px`;
+    box.style.opacity = isSelected ? "1" : "0.4";
+    box.style.borderColor = isSelected ? "#38bdf8" : "#94a3b8";
+    box.title = `Drag to move: ${l.label}`;
+
+    // Mouse drag-to-move directly on the PDF page!
+    box.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.selectedLayerId = l.id;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origLeft = parseFloat(box.style.left);
+      const origTop = parseFloat(box.style.top);
+      let dxPx = 0;
+      let dyPx = 0;
+
+      const onMove = (ev) => {
+        dxPx = ev.clientX - startX;
+        dyPx = ev.clientY - startY;
+        box.style.left = `${origLeft + dxPx}px`;
+        box.style.top = `${origTop + dyPx}px`;
+      };
+      const onUp = async () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        if (Math.abs(dxPx) >= 3 || Math.abs(dyPx) >= 3) {
+          const dxPt = +(dxPx / scaleX).toFixed(2);
+          const dyPt = +(dyPx / scaleY).toFixed(2);
+          if (state.multiSelectedLayerIds.size > 1 && state.multiSelectedLayerIds.has(l.id)) {
+            await moveSelectedLayersRaw(dxPt, dyPt);
+          } else {
+            await moveLayerBy(l, dxPt, dyPt);
+          }
+        }
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+
+    layerHighlightOverlay.appendChild(box);
+  }
+}
+
+async function moveSelectedLayers(dirX, dirY) {
+  const step = parseFloat($("moveStepPt").value) || 12;
+  await moveSelectedLayersRaw(dirX * step, dirY * step);
+}
+
+async function moveSelectedLayersRaw(dx, dy) {
+  const chosen = state.layers.filter((l) => state.multiSelectedLayerIds.has(l.id));
+  if (!chosen.length) return;
+  try {
+    for (const l of chosen) {
+      const endpoint = l.kind === "image" ? "move-image" : "move-text";
+      const body =
+        l.kind === "image"
+          ? { page_index: state.currentPage, xref: l.xref, old_bbox: l.bbox, dx, dy }
+          : {
+              page_index: state.currentPage,
+              old_bbox: l.bbox,
+              origin: l.origin,
+              text: l.text,
+              font: l.font,
+              font_size: l.size,
+              color_hex: l.color,
+              dx,
+              dy,
+            };
+      const res = await fetch(`/api/doc/${state.sid}/layers/${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error((await res.json()).detail || "Move failed");
+      updateDocControls(await res.json());
+    }
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    toast(`Moved ${chosen.length} layer(s) together!`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function runAdobeSpecClean() {
+  if (!state.sid) return toast("Open a PDF first.", "error");
+  try {
+    toast("Running lossless PDF-spec watermark cleanup (/Artifact, Form XObject, OCG)...", "info");
+    const res = await fetch(`/api/doc/${state.sid}/watermarks/remove-adobe-spec`, { method: "POST" });
+    if (!res.ok) throw new Error((await res.json()).detail || "Cleanup failed");
+    const data = await res.json();
+    updateDocControls(data.info);
+    if (data.stats.total_removed > 0) {
+      buildThumbnails();
+      await loadPage(state.currentPage);
+      toast(
+        `Cleaned ${data.stats.artifacts_removed} Artifact(s), ${data.stats.xobjects_removed} Form XObject(s), ${data.stats.ocgs_disabled} OCG layer(s) — zero quality loss!`,
+        "success"
+      );
+    } else {
+      toast("No Adobe-style /Artifact, Form XObject, or OCG watermark tags found on this PDF.", "info");
+    }
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
 async function loadLayersPanel() {
   if (!state.sid) return;
   try {
@@ -1101,6 +1247,11 @@ async function loadLayersPanel() {
     const list = $("layersList");
     list.innerHTML = "";
     const layers = data.layers || [];
+    state.layers = layers;
+    state.multiSelectedLayerIds.clear();
+    updateMultiMoveBar();
+    renderLayerHighlights();
+
     if (!layers.length) {
       list.innerHTML = '<div class="empty-hint">No layers detected on this page.</div>';
       return;
@@ -1108,7 +1259,7 @@ async function loadLayersPanel() {
 
     for (const l of layers) {
       const card = document.createElement("div");
-      card.className = "wm-card";
+      card.className = `wm-card ${state.selectedLayerId === l.id ? "layer-card-active" : ""}`;
       card.style.borderLeftColor = l.overlaps_below ? "#f59e0b" : l.kind === "image" ? "#3b82f6" : "#10b981";
       const badge = l.overlaps_below
         ? '<span class="wm-later-badge" style="background:rgba(245,158,11,0.22);color:#fcd34d;">Above Logo</span>'
@@ -1116,16 +1267,49 @@ async function loadLayersPanel() {
         ? '<span class="wm-later-badge">Base Layer</span>'
         : "";
       const safeLabel = (l.label || "").replace(/</g, "&lt;");
-      card.innerHTML = `
-        <div class="img-card-top">
-          <div class="img-thumb-wrap">${l.thumbnail ? `<img src="${l.thumbnail}" alt="layer" />` : l.kind.toUpperCase()}</div>
-          <div class="img-card-meta">
-            <strong>Z${l.z_index} · ${l.role}${badge}</strong>
-            <div>"${safeLabel}"</div>
-            <div>${l.kind === "image" ? (l.has_alpha ? "Has Alpha Transparency" : "Image") : `${l.size}pt`}</div>
-          </div>
+
+      const checkRow = document.createElement("div");
+      checkRow.className = "layer-check-row";
+      const chkLabel = document.createElement("label");
+      chkLabel.style.cssText = "display:inline-flex;align-items:center;gap:5px;cursor:pointer;";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = state.multiSelectedLayerIds.has(l.id);
+      chk.addEventListener("change", (e) => {
+        e.stopPropagation();
+        if (chk.checked) state.multiSelectedLayerIds.add(l.id);
+        else state.multiSelectedLayerIds.delete(l.id);
+        updateMultiMoveBar();
+        renderLayerHighlights();
+      });
+      chkLabel.appendChild(chk);
+      chkLabel.appendChild(document.createTextNode(`Select Z${l.z_index}`));
+      checkRow.appendChild(chkLabel);
+      const hint = document.createElement("span");
+      hint.textContent = "Click to locate";
+      checkRow.appendChild(hint);
+      card.appendChild(checkRow);
+
+      const top = document.createElement("div");
+      top.className = "img-card-top";
+      top.style.cursor = "pointer";
+      top.innerHTML = `
+        <div class="img-thumb-wrap">${l.thumbnail ? `<img src="${l.thumbnail}" alt="layer" />` : l.kind.toUpperCase()}</div>
+        <div class="img-card-meta">
+          <strong>${l.role}${badge}</strong>
+          <div>"${safeLabel}"</div>
+          <div>${l.kind === "image" ? (l.has_alpha ? "Has Alpha Transparency" : "Image") : `${l.size}pt`}</div>
         </div>
       `;
+      top.addEventListener("click", () => {
+        state.selectedLayerId = l.id;
+        document.querySelectorAll("#layersList .wm-card").forEach((c) => c.classList.remove("layer-card-active"));
+        card.classList.add("layer-card-active");
+        renderLayerHighlights();
+        const hl = layerHighlightOverlay.querySelector(".layer-highlight-box");
+        if (hl) hl.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+      });
+      card.appendChild(top);
 
       const controls = document.createElement("div");
       controls.style.cssText = "display:grid; grid-template-columns:repeat(4,1fr) auto; gap:4px;";
@@ -1539,6 +1723,17 @@ function init() {
   $("qrBorder").addEventListener("input", updateQrPreview);
 
   $("refreshLayersBtn").addEventListener("click", loadLayersPanel);
+  $("mmLeft").addEventListener("click", () => moveSelectedLayers(-1, 0));
+  $("mmRight").addEventListener("click", () => moveSelectedLayers(1, 0));
+  $("mmUp").addEventListener("click", () => moveSelectedLayers(0, -1));
+  $("mmDown").addEventListener("click", () => moveSelectedLayers(0, 1));
+  $("mmClear").addEventListener("click", () => {
+    state.multiSelectedLayerIds.clear();
+    updateMultiMoveBar();
+    renderLayerHighlights();
+    loadLayersPanel();
+  });
+  $("adobeSpecCleanBtn").addEventListener("click", runAdobeSpecClean);
   $("detectWatermarksBtn").addEventListener("click", detectWatermarksAllPages);
   $("showWmOverlayToggle").addEventListener("change", renderWatermarkOverlay);
   $("wmRemoveVerifiedBtn").addEventListener("click", removeVerifiedBranding);

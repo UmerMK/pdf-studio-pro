@@ -215,6 +215,31 @@ def test_yellow_on_yellow_and_multi_spot_removal():
     print("[PASS] test_yellow_on_yellow_and_multi_spot_removal")
 
 
+def test_adobe_spec_artifact_watermark_lossless_removal():
+    le = LayersEngine()
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text(fitz.Point(72, 200), "Real Original Textbook Content", fontsize=14, fontname="helv")
+
+    c_xref = page.get_contents()[0]
+    orig_stream = doc.xref_stream(c_xref)
+    wm_block = b"\n/Artifact << /Type /Pagination /Subtype /Watermark >> BDC\nBT /F1 24 Tf 100 400 Td (ADOBE WATERMARK) Tj ET\nEMC\n"
+    doc.update_stream(c_xref, orig_stream + wm_block)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    cleaned, stats = le.remove_adobe_spec_watermarks(pdf_bytes)
+    assert stats["artifacts_removed"] == 1
+    assert stats["total_removed"] >= 1
+
+    d2 = fitz.open(stream=cleaned, filetype="pdf")
+    txt = d2[0].get_text()
+    d2.close()
+    assert "ADOBE WATERMARK" not in txt
+    assert "Real Original Textbook Content" in txt
+    print(f"[PASS] test_adobe_spec_artifact_watermark_lossless_removal ({stats})")
+
+
 if __name__ == "__main__":
     test_layers_detects_overlap_above_logo()
     test_move_image_preserves_alpha()
@@ -222,4 +247,5 @@ if __name__ == "__main__":
     test_deep_remove_circular_scattered_stamp_keeps_same_color_logo()
     test_surgical_remove_preserves_real_body_text_inside_stamp_box()
     test_yellow_on_yellow_and_multi_spot_removal()
-    print("\nALL 6 LAYERS & SMART WATERMARK TESTS PASSED!")
+    test_adobe_spec_artifact_watermark_lossless_removal()
+    print("\nALL 7 LAYERS & PDF-SPEC WATERMARK TESTS PASSED!")
