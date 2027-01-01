@@ -376,52 +376,31 @@
           </div>
         </section>
 
-        <!-- TAB 5: Intelligent Watermark Inspector -->
+        <!-- TAB 5: Clean & Professional Watermark Removal -->
         <section class="tab-pane" id="tab-clean">
           <div class="pane-intro">
-            <button class="btn btn-accent full" id="adobeSpecCleanBtn" style="padding:10px 12px; font-size:13px;" title="Lossless PDF-spec removal: /Artifact /Subtype /Watermark, Form XObjects & OCG layers (same method as Adobe Acrobat)">⚡ One-Click Lossless Clean (Adobe Spec)</button>
-            <p class="muted" style="margin-top:6px;">Removes official PDF watermark layers (<code>/Artifact</code>, <code>Form XObject</code>, <code>OCG</code>) instantly with zero quality loss.</p>
-            <button class="btn btn-primary full" id="detectWatermarksBtn" style="margin-top:8px;">🔍 Inspect All Pages &amp; Timeline</button>
-            <div class="wm-legend">
-              <span><i style="background:#3b82f6"></i>Editor</span>
-              <span><i style="background:#f59e0b"></i>User</span>
-              <span><i style="background:#ef4444"></i>Protected</span>
-              <span><i style="background:#94a3b8"></i>Review</span>
-            </div>
-            <label class="toggle-row" style="margin:6px 0 4px;">
-              <input type="checkbox" id="showWmOverlayToggle" checked />
-              <span>Show color-coded boxes on page</span>
-            </label>
+            <h3 style="font-size:14px; margin-bottom:6px;">Remove Watermark</h3>
+            <p class="muted" style="margin-bottom:12px;">
+              Uses the official PDF specification method (<code>/Artifact</code>, <code>Form XObject</code>, and <code>OCG</code> layers) to strip watermarks losslessly — keeping your background logos, colors, and text 100% intact.
+            </p>
+            <button class="btn btn-accent full" id="adobeSpecCleanBtn" style="padding:11px 14px; font-size:13px;">
+              ⚡ Remove Watermark (Lossless)
+            </button>
           </div>
-
-          <!-- Forensic Timeline Summary -->
-          <div id="wmTimelineCard" class="wm-timeline hidden"></div>
-
-          <!-- Permission Checkbox -->
-          <label class="wm-perm-box">
-            <input type="checkbox" id="wmPermissionCheck" />
-            <span>I own this PDF or have permission to edit it.</span>
-          </label>
-
-          <button class="btn btn-accent full hidden" id="wmRemoveVerifiedBtn" style="margin-bottom:10px;">
-            Remove Verified Editor Branding (Blue Only)
-          </button>
 
           <div class="divider-h"></div>
 
           <div class="field">
-            <label for="wmCustomText">Manual Remove Exact Phrase</label>
-            <input type="text" id="wmCustomText" placeholder="e.g. PDF-XChange, DEMO, DRAFT..." />
-            <div class="row-2" style="margin-top:8px;">
+            <label for="wmCustomText">Remove Specific Watermark Text</label>
+            <input type="text" id="wmCustomText" placeholder="e.g. DRAFT, DEMO, PDF-XChange..." />
+            <label class="wm-perm-box" style="margin:8px 0;">
+              <input type="checkbox" id="wmPermissionCheck" checked />
+              <span>I own this PDF or have permission to edit it.</span>
+            </label>
+            <div class="row-2">
               <button class="btn btn-danger btn-sm" id="wmRemoveAllBtn">Remove All Pages</button>
               <button class="btn btn-ghost btn-sm" id="wmRemovePageBtn">This Page Only</button>
             </div>
-          </div>
-
-          <div class="divider-h"></div>
-
-          <div id="watermarksList" class="fonts-list">
-            <div class="empty-hint">Click "Inspect All Pages &amp; Timeline" to scan with color-coded forensic classification.</div>
           </div>
         </section>
       </aside>

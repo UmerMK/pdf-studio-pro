@@ -947,30 +947,7 @@ async function applyQR(customBbox = null) {
 // ---------------------------------------------------------------------------
 
 function renderWatermarkOverlay() {
-  watermarkOverlay.innerHTML = "";
-  if (!$("showWmOverlayToggle").checked || !state.detectedWatermarks.length) return;
-  const scaleX = pageImage.clientWidth / state.pageWidthPt;
-  const scaleY = pageImage.clientHeight / state.pageHeightPt;
-
-  for (const wm of state.detectedWatermarks) {
-    if (wm.page_index !== state.currentPage) continue;
-    const [x0, y0, x1, y1] = wm.bbox;
-    const box = document.createElement("div");
-    box.className = "wm-box";
-    box.style.left = `${x0 * scaleX}px`;
-    box.style.top = `${y0 * scaleY}px`;
-    box.style.width = `${Math.max(12, (x1 - x0) * scaleX)}px`;
-    box.style.height = `${Math.max(12, (y1 - y0) * scaleY)}px`;
-    box.style.borderColor = wm.color;
-    box.style.background = `${wm.color}22`;
-    box.title = `${wm.category_label} (${Math.round(wm.confidence * 100)}%)\n${wm.explanation}`;
-    const tag = document.createElement("div");
-    tag.className = "wm-box-tag";
-    tag.style.background = wm.color;
-    tag.textContent = `${wm.category_label} ${Math.round(wm.confidence * 100)}%`;
-    box.appendChild(tag);
-    watermarkOverlay.appendChild(box);
-  }
+  if (watermarkOverlay) watermarkOverlay.innerHTML = "";
 }
 
 async function detectWatermarksAllPages() {
@@ -1105,8 +1082,7 @@ async function removeWatermarkItem(wm, scope = "all") {
     if (data.removed > 0) {
       buildThumbnails();
       await loadPage(state.currentPage);
-      await detectWatermarksAllPages();
-      toast(`Removed ${data.removed} item(s) transparently!`, "success");
+      toast(`Removed ${data.removed} watermark occurrence(s) transparently!`, "success");
     } else {
       toast("No matching occurrences found.", "info");
     }
@@ -1371,41 +1347,6 @@ async function loadLayersPanel() {
       controls.appendChild(delBtn);
 
       card.appendChild(controls);
-
-      if (l.kind === "text") {
-        const simBtn = document.createElement("button");
-        simBtn.className = "btn btn-ghost btn-sm full";
-        simBtn.textContent = "Find & Remove Similar (All Pages)";
-        simBtn.title = "Finds every identical watermark copy across all pages & corners and removes them safely (ignores long paragraphs & preserves BG color!)";
-        simBtn.addEventListener("click", async () => {
-          try {
-            const res = await fetch(`/api/doc/${state.sid}/layers/remove-similar-watermarks`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                sample_text: l.text.trim(),
-                sample_font: l.font,
-                sample_size: l.size,
-                sample_color_hex: l.color,
-                remove: true,
-              }),
-            });
-            if (!res.ok) throw new Error((await res.json()).detail || "Failed");
-            const data = await res.json();
-            updateDocControls(data.info);
-            buildThumbnails();
-            await loadPage(state.currentPage);
-            toast(
-              `Removed ${data.stats.removed} matching copy(ies) across ${data.stats.page_count} page(s)!`,
-              "success"
-            );
-          } catch (err) {
-            toast(err.message, "error");
-          }
-        });
-        card.appendChild(simBtn);
-      }
-
       list.appendChild(card);
     }
   } catch (_) {}
@@ -1765,9 +1706,6 @@ function init() {
     loadLayersPanel();
   });
   $("adobeSpecCleanBtn").addEventListener("click", runAdobeSpecClean);
-  $("detectWatermarksBtn").addEventListener("click", detectWatermarksAllPages);
-  $("showWmOverlayToggle").addEventListener("change", renderWatermarkOverlay);
-  $("wmRemoveVerifiedBtn").addEventListener("click", removeVerifiedBranding);
   $("wmRemoveAllBtn").addEventListener("click", () => {
     const txt = $("wmCustomText").value.trim();
     if (!txt) return toast("Enter the watermark text to remove.", "error");

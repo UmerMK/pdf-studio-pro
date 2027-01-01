@@ -164,16 +164,19 @@ class LayersEngine:
         new_bbox: List[float],
     ) -> bytes:
         """
-        Move an image/logo/QR to a new bounding box while preserving its original pixels
-        and alpha transparency mask (/SMask) — without painting any white box!
+        SURGICAL image move: moves ONLY the image with `xref` to `new_bbox`
+        while preserving its alpha transparency mask (/SMask) AND NEVER
+        touching or deleting any background logo/image sitting underneath it!
         """
+        import re
+
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         try:
             page = doc[page_index]
             if xref <= 0:
                 return pdf_bytes
 
-            # Extract original image AND re-attach its /SMask alpha channel if present!
+            # 1. Extract target image + re-attach its real /SMask alpha channel if present
             img_dict = doc.extract_image(xref)
             base_pil = Image.open(io.BytesIO(img_dict["image"]))
             smask_xref = int(img_dict.get("smask", 0) or 0)
@@ -188,15 +191,36 @@ class LayersEngine:
             base_pil.save(buf, format="PNG")
             img_png = buf.getvalue()
 
-            # Remove old image placement transparently (fill=None keeps background color!)
-            page.add_redact_annot(fitz.Rect(*old_bbox), fill=None)
-            page.apply_redactions(
-                images=fitz.PDF_REDACT_IMAGE_REMOVE,
-                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
-                text=fitz.PDF_REDACT_TEXT_NONE,
-            )
+            # 2. Remove ONLY this specific image's `/Name Do` reference from the content stream
+            #    (NEVER uses PDF_REDACT_IMAGE_REMOVE, which would wipe overlapping background logos!)
+            removed_via_stream = False
+            try:
+                page.clean_contents()
+                target_names: List[str] = []
+                for im_tuple in page.get_images(full=True):
+                    # (xref, smask, width, height, bpc, colorspace, alt, name, filter)
+                    if int(im_tuple[0]) == xref and im_tuple[7]:
+                        target_names.append(im_tuple[7])
+                for c_xref in (page.get_contents() or []):
+                    stream = doc.xref_stream(c_xref)
+                    if not stream:
+                        continue
+                    updated = stream
+                    for tname in target_names:
+                        do_re = re.compile(rb"/" + re.escape(tname.encode("latin-1")) + rb"\s+Do\b")
+                        updated, n = do_re.subn(b"", updated)
+                        if n > 0:
+                            removed_via_stream = True
+                    if updated != stream:
+                        doc.update_stream(c_xref, updated)
+            except Exception:
+                removed_via_stream = False
 
-            # Insert at new position preserving transparency
+            if not removed_via_stream:
+                # Fallback: delete only this image xref (still never deletes other overlapping images!)
+                page.delete_image(xref)
+
+            # 3. Re-insert at the new coordinates preserving full alpha transparency
             page.insert_image(fitz.Rect(*new_bbox), stream=img_png, overlay=True, keep_proportion=False)
             return doc.tobytes(garbage=3, deflate=True)
         finally:

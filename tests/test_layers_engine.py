@@ -240,6 +240,45 @@ def test_adobe_spec_artifact_watermark_lossless_removal():
     print(f"[PASS] test_adobe_spec_artifact_watermark_lossless_removal ({stats})")
 
 
+def test_move_overlapping_image_never_deletes_transparent_bg_logo():
+    le = LayersEngine()
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+
+    # 1. Base layer: Transparent blue background logo
+    bg_logo = Image.new("RGBA", (220, 220), (0, 0, 0, 0))
+    d1 = ImageDraw.Draw(bg_logo)
+    d1.ellipse((10, 10, 210, 210), fill=(30, 120, 210, 130))
+    b1 = io.BytesIO()
+    bg_logo.save(b1, format="PNG")
+    page.insert_image(fitz.Rect(150, 200, 370, 420), stream=b1.getvalue(), overlay=False)
+
+    # 2. Top layer: Small red stamp image placed DIRECTLY ON TOP of the background logo!
+    top_img = Image.new("RGBA", (80, 80), (0, 0, 0, 0))
+    d2 = ImageDraw.Draw(top_img)
+    d2.rectangle((5, 5, 75, 75), fill=(220, 40, 40, 220))
+    b2 = io.BytesIO()
+    top_img.save(b2, format="PNG")
+    page.insert_image(fitz.Rect(220, 260, 300, 340), stream=b2.getvalue(), overlay=True)
+
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    before = [l for l in le.get_page_layers(pdf_bytes, 0)["layers"] if l["kind"] == "image"]
+    assert len(before) == 2
+    # Smaller/top image is the red stamp
+    top_layer = min(before, key=lambda l: (l["bbox"][2] - l["bbox"][0]) * (l["bbox"][3] - l["bbox"][1]))
+    x0, y0, x1, y1 = top_layer["bbox"]
+
+    moved = le.move_image_layer(
+        pdf_bytes, 0, top_layer["xref"], top_layer["bbox"], [x0 + 180, y0, x1 + 180, y1]
+    )
+    after = [l for l in le.get_page_layers(moved, 0)["layers"] if l["kind"] == "image"]
+    assert len(after) == 2, f"Background logo DISAPPEARED when moving top image! Remaining: {len(after)}"
+    assert all(im["has_alpha"] is True for im in after), "Alpha transparency was lost!"
+    print("[PASS] test_move_overlapping_image_never_deletes_transparent_bg_logo")
+
+
 if __name__ == "__main__":
     test_layers_detects_overlap_above_logo()
     test_move_image_preserves_alpha()
@@ -248,4 +287,5 @@ if __name__ == "__main__":
     test_surgical_remove_preserves_real_body_text_inside_stamp_box()
     test_yellow_on_yellow_and_multi_spot_removal()
     test_adobe_spec_artifact_watermark_lossless_removal()
-    print("\nALL 7 LAYERS & PDF-SPEC WATERMARK TESTS PASSED!")
+    test_move_overlapping_image_never_deletes_transparent_bg_logo()
+    print("\nALL 8 LAYERS & MOVE TESTS PASSED!")
