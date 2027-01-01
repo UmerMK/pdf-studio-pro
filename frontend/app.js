@@ -27,6 +27,7 @@ const state = {
   addTextPoint: null, // {x, y} in PDF points
   detectedQRs: [],
   selectedQR: null, // detected QR object when replacing
+  detectedWatermarks: [],
 };
 
 // DOM Refs
@@ -39,6 +40,7 @@ const pageImage = $("pageImage");
 const imageOverlay = $("imageOverlay");
 const textOverlay = $("textOverlay");
 const qrOverlay = $("qrOverlay");
+const watermarkOverlay = $("watermarkOverlay");
 const drawBox = $("drawBox");
 const pagesList = $("pagesList");
 const pageCountPill = $("pageCountPill");
@@ -221,6 +223,7 @@ async function loadPage(index) {
   renderImageOverlay();
   renderTextOverlay();
   renderQrOverlay();
+  renderWatermarkOverlay();
   renderFontsInventory();
   renderImagesInventory();
   zoomLabel.textContent = `${Math.round((state.zoom / 1.4) * 100)}%`;
@@ -881,55 +884,136 @@ async function applyQR(customBbox = null) {
 }
 
 // ---------------------------------------------------------------------------
-// Smart Watermark & Editor Stamp Cleaner
+// Intelligent Watermark Inspector (4-Category Forensic Classification)
 // ---------------------------------------------------------------------------
+
+function renderWatermarkOverlay() {
+  watermarkOverlay.innerHTML = "";
+  if (!$("showWmOverlayToggle").checked || !state.detectedWatermarks.length) return;
+  const scaleX = pageImage.clientWidth / state.pageWidthPt;
+  const scaleY = pageImage.clientHeight / state.pageHeightPt;
+
+  for (const wm of state.detectedWatermarks) {
+    if (wm.page_index !== state.currentPage) continue;
+    const [x0, y0, x1, y1] = wm.bbox;
+    const box = document.createElement("div");
+    box.className = "wm-box";
+    box.style.left = `${x0 * scaleX}px`;
+    box.style.top = `${y0 * scaleY}px`;
+    box.style.width = `${Math.max(12, (x1 - x0) * scaleX)}px`;
+    box.style.height = `${Math.max(12, (y1 - y0) * scaleY)}px`;
+    box.style.borderColor = wm.color;
+    box.style.background = `${wm.color}22`;
+    box.title = `${wm.category_label} (${Math.round(wm.confidence * 100)}%)\n${wm.explanation}`;
+    const tag = document.createElement("div");
+    tag.className = "wm-box-tag";
+    tag.style.background = wm.color;
+    tag.textContent = `${wm.category_label} ${Math.round(wm.confidence * 100)}%`;
+    box.appendChild(tag);
+    watermarkOverlay.appendChild(box);
+  }
+}
 
 async function detectWatermarksAllPages() {
   if (!state.sid) return toast("Open a PDF first.", "error");
-  toast("Scanning all pages for stamps & watermarks...", "info");
+  toast("Running forensic watermark & timeline scan...", "info");
   try {
     const res = await fetch(`/api/doc/${state.sid}/watermarks/detect`);
-    if (!res.ok) throw new Error((await res.json()).detail || "Scan failed");
+    if (!res.ok) throw new Error((await res.json()).detail || "Inspection failed");
     const data = await res.json();
+    state.detectedWatermarks = data.watermarks || [];
+    renderWatermarkOverlay();
+
+    // Render Forensic Timeline summary
+    const tl = data.timeline || {};
+    const tlCard = $("wmTimelineCard");
+    tlCard.classList.remove("hidden");
+    tlCard.innerHTML = `
+      <div><strong>Created:</strong> ${tl.created} · <strong>Modified:</strong> ${tl.modified}</div>
+      <div><strong>Revisions (<code>%%EOF</code>):</strong> ${tl.revision_count} ${tl.has_incremental_updates ? '<span class="wm-later-badge">Modified Later</span>' : ""}</div>
+      <div><strong>Producer:</strong> ${tl.producer}</div>
+      <div><strong>Signatures:</strong> ${tl.signature_count} · <strong>Body Font:</strong> ${tl.body_font}</div>
+    `;
+
+    // Show one-click "Remove Verified Editor Branding" only if Category A items exist
+    const has3p = (data.counts?.third_party_branding || 0) > 0;
+    $("wmRemoveVerifiedBtn").classList.toggle("hidden", !has3p);
+    if (has3p) {
+      $("wmRemoveVerifiedBtn").textContent = `Remove Verified Editor Branding (${data.counts.third_party_branding})`;
+    }
+
     const list = $("watermarksList");
     list.innerHTML = "";
-    const items = data.watermarks || [];
-
-    if (!items.length) {
-      list.innerHTML = '<div class="empty-hint">No obvious trial stamps or repeated watermarks found. You can still type any exact phrase above to remove it!</div>';
-      return toast("Scan complete — no obvious watermarks detected.", "info");
+    if (!state.detectedWatermarks.length) {
+      list.innerHTML = '<div class="empty-hint">Clean PDF! No watermarks, trial stamps, or suspicious overlays detected. Normal body text was safely ignored.</div>';
+      return toast("Clean PDF — zero watermarks detected!", "success");
     }
 
-    for (const wm of items) {
+    for (const wm of state.detectedWatermarks) {
       const card = document.createElement("div");
-      card.className = "font-card";
+      card.className = "wm-card";
+      card.style.borderLeftColor = wm.color;
       const safeVal = (wm.value || "").replace(/</g, "&lt;");
+      const laterBadge = wm.added_later ? '<span class="wm-later-badge">Added Later</span>' : "";
       card.innerHTML = `
-        <div class="font-card-head">
-          <div class="font-card-name">${wm.label}</div>
-          <span class="pill">${wm.count}× / ${wm.page_count}p</span>
+        <div class="img-card-top">
+          <div class="img-thumb-wrap">${wm.thumbnail ? `<img src="${wm.thumbnail}" alt="wm" />` : "WM"}</div>
+          <div class="img-card-meta">
+            <strong style="color:${wm.color}">${wm.category_label} · ${Math.round(wm.confidence * 100)}%${laterBadge}</strong>
+            <div>Page ${wm.page_index + 1} · ${wm.kind} · rot ${wm.rotation}° · op ${Math.round(wm.opacity * 100)}%</div>
+            <div>"${safeVal.slice(0, 48)}"</div>
+          </div>
         </div>
-        <div class="font-card-sample">"${safeVal}"</div>
+        <div class="wm-why">${wm.explanation}</div>
       `;
-      const actions = document.createElement("div");
-      actions.className = "img-card-actions-4";
 
-      const rmAll = document.createElement("button");
-      rmAll.className = "btn btn-danger btn-sm";
-      rmAll.textContent = "Remove All Pages";
-      rmAll.addEventListener("click", () => removeWatermarkItem(wm, "all"));
+      if (wm.protected) {
+        const lock = document.createElement("div");
+        lock.className = "wm-locked-badge";
+        lock.textContent = "Protected Security Marking — Auto-Removal Blocked";
+        card.appendChild(lock);
+      } else {
+        const actions = document.createElement("div");
+        actions.className = "img-card-actions-4";
+        const jumpBtn = document.createElement("button");
+        jumpBtn.className = "btn btn-ghost btn-sm";
+        jumpBtn.textContent = `Go to P.${wm.page_index + 1}`;
+        jumpBtn.addEventListener("click", () => loadPage(wm.page_index));
 
-      const rmPage = document.createElement("button");
-      rmPage.className = "btn btn-ghost btn-sm";
-      rmPage.textContent = "This Page Only";
-      rmPage.addEventListener("click", () => removeWatermarkItem(wm, "page"));
+        const rmBtn = document.createElement("button");
+        rmBtn.className = "btn btn-danger btn-sm";
+        rmBtn.textContent = "Remove";
+        rmBtn.addEventListener("click", () => removeWatermarkItem(wm, "page"));
 
-      actions.appendChild(rmAll);
-      actions.appendChild(rmPage);
-      card.appendChild(actions);
+        actions.appendChild(jumpBtn);
+        actions.appendChild(rmBtn);
+        card.appendChild(actions);
+      }
       list.appendChild(card);
     }
-    toast(`Found ${items.length} removable watermark/stamp pattern(s)!`, "success");
+    toast(`Inspected ${data.total_pages} page(s): ${state.detectedWatermarks.length} item(s) classified.`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function removeVerifiedBranding() {
+  if (!$("wmPermissionCheck").checked) {
+    return toast("Please check the permission box first.", "error");
+  }
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/watermarks/remove-verified-branding`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_confirmed_permission: true }),
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || "Removal failed");
+    const data = await res.json();
+    updateDocControls(data.info);
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    await detectWatermarksAllPages();
+    toast(`Removed ${data.removed} verified editor branding item(s)! Protected & user items untouched.`, "success");
   } catch (err) {
     toast(err.message, "error");
   }
@@ -937,6 +1021,9 @@ async function detectWatermarksAllPages() {
 
 async function removeWatermarkItem(wm, scope = "all") {
   if (!state.sid) return;
+  if (!$("wmPermissionCheck").checked) {
+    return toast("Please check the permission box first.", "error");
+  }
   try {
     const res = await fetch(`/api/doc/${state.sid}/watermarks/remove`, {
       method: "POST",
@@ -944,11 +1031,13 @@ async function removeWatermarkItem(wm, scope = "all") {
       body: JSON.stringify({
         kind: wm.kind,
         value: wm.value || "",
+        category: wm.category || "unknown",
         scope,
-        page_index: state.currentPage,
+        page_index: scope === "page" ? (wm.page_index ?? state.currentPage) : state.currentPage,
         xref: wm.xref || null,
         bbox: wm.bbox || null,
         annot_type: wm.annot_type || null,
+        user_confirmed_permission: true,
       }),
     });
     if (!res.ok) throw new Error((await res.json()).detail || "Removal failed");
@@ -958,7 +1047,7 @@ async function removeWatermarkItem(wm, scope = "all") {
       buildThumbnails();
       await loadPage(state.currentPage);
       await detectWatermarksAllPages();
-      toast(`Removed ${data.removed} watermark/stamp occurrence(s) transparently!`, "success");
+      toast(`Removed ${data.removed} item(s) transparently!`, "success");
     } else {
       toast("No matching occurrences found.", "info");
     }
@@ -1182,15 +1271,17 @@ function init() {
   $("qrBorder").addEventListener("input", updateQrPreview);
 
   $("detectWatermarksBtn").addEventListener("click", detectWatermarksAllPages);
+  $("showWmOverlayToggle").addEventListener("change", renderWatermarkOverlay);
+  $("wmRemoveVerifiedBtn").addEventListener("click", removeVerifiedBranding);
   $("wmRemoveAllBtn").addEventListener("click", () => {
     const txt = $("wmCustomText").value.trim();
     if (!txt) return toast("Enter the watermark text to remove.", "error");
-    removeWatermarkItem({ kind: "text", value: txt }, "all");
+    removeWatermarkItem({ kind: "text", value: txt, category: "user_watermark" }, "all");
   });
   $("wmRemovePageBtn").addEventListener("click", () => {
     const txt = $("wmCustomText").value.trim();
     if (!txt) return toast("Enter the watermark text to remove.", "error");
-    removeWatermarkItem({ kind: "text", value: txt }, "page");
+    removeWatermarkItem({ kind: "text", value: txt, category: "user_watermark" }, "page");
   });
 
   syncColorPair("editTextColor", "editTextColorHex");

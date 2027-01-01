@@ -15,13 +15,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from pdf_engine import PDFEngine
+from watermark_inspector import WatermarkInspector
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 TEMP_DIR = BASE_DIR / ".runtime_cache"
 
-app = FastAPI(title="PDF Studio Pro", version="1.0.0")
+app = FastAPI(title="PDF Studio Pro", version="2.0.0")
 engine = PDFEngine(temp_dir=TEMP_DIR)
+wm_inspector = WatermarkInspector()
 
 
 # ---------------------------------------------------------------------------
@@ -103,12 +105,18 @@ class RemoveBgReq(BaseModel):
 class RemoveWatermarkReq(BaseModel):
     kind: str  # "annot" | "text" | "image"
     value: str = ""
+    category: str = "unknown"
     scope: str = "all"  # "all" | "page"
     page_index: int = 0
     xref: Optional[int] = None
     bbox: Optional[List[float]] = None
     annot_type: Optional[str] = None
     case_sensitive: bool = False
+    user_confirmed_permission: bool = False
+
+
+class RemoveVerifiedBrandingReq(BaseModel):
+    user_confirmed_permission: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -428,15 +436,23 @@ def region_export(
 @app.get("/api/doc/{sid}/watermarks/detect")
 def watermarks_detect(sid: str):
     try:
-        return engine.detect_watermarks(sid)
+        session = engine.get_session(sid)
+        return wm_inspector.inspect(session.doc_bytes)
     except KeyError:
         raise HTTPException(404, "Session not found")
     except Exception as exc:
-        raise HTTPException(500, f"Watermark scan failed: {exc}")
+        raise HTTPException(500, f"Watermark inspection failed: {exc}")
 
 
 @app.post("/api/doc/{sid}/watermarks/remove")
 def watermarks_remove(sid: str, req: RemoveWatermarkReq):
+    if not req.user_confirmed_permission:
+        raise HTTPException(403, "Please confirm you own this document or have permission to edit it.")
+    if req.category == "official_security" or req.kind == "signature":
+        raise HTTPException(
+            403,
+            "Protected official security marking or digital signature cannot be removed automatically.",
+        )
     try:
         return engine.remove_watermark(
             sid=sid,
@@ -453,6 +469,39 @@ def watermarks_remove(sid: str, req: RemoveWatermarkReq):
         raise HTTPException(404, "Session not found")
     except Exception as exc:
         raise HTTPException(500, f"Watermark removal failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/watermarks/remove-verified-branding")
+def watermarks_remove_verified(sid: str, req: RemoveVerifiedBrandingReq):
+    if not req.user_confirmed_permission:
+        raise HTTPException(403, "Please confirm you own this document or have permission to edit it.")
+    try:
+        session = engine.get_session(sid)
+        report = wm_inspector.inspect(session.doc_bytes)
+        targets = [w for w in report["watermarks"] if w["category"] == "third_party_branding"]
+        seen = set()
+        total_removed = 0
+        for w in targets:
+            key = (w["kind"], w["value"], w["page_index"])
+            if key in seen:
+                continue
+            seen.add(key)
+            res = engine.remove_watermark(
+                sid=sid,
+                kind=w["kind"],
+                value=w["value"],
+                scope="page",
+                page_index=w["page_index"],
+                xref=w.get("xref"),
+                bbox=w.get("bbox"),
+                annot_type=w.get("annot_type"),
+            )
+            total_removed += res["removed"]
+        return {"removed": total_removed, "info": engine.get_document_info(sid)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Verified branding removal failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
