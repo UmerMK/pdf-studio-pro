@@ -881,6 +881,93 @@ async function applyQR(customBbox = null) {
 }
 
 // ---------------------------------------------------------------------------
+// Smart Watermark & Editor Stamp Cleaner
+// ---------------------------------------------------------------------------
+
+async function detectWatermarksAllPages() {
+  if (!state.sid) return toast("Open a PDF first.", "error");
+  toast("Scanning all pages for stamps & watermarks...", "info");
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/watermarks/detect`);
+    if (!res.ok) throw new Error((await res.json()).detail || "Scan failed");
+    const data = await res.json();
+    const list = $("watermarksList");
+    list.innerHTML = "";
+    const items = data.watermarks || [];
+
+    if (!items.length) {
+      list.innerHTML = '<div class="empty-hint">No obvious trial stamps or repeated watermarks found. You can still type any exact phrase above to remove it!</div>';
+      return toast("Scan complete — no obvious watermarks detected.", "info");
+    }
+
+    for (const wm of items) {
+      const card = document.createElement("div");
+      card.className = "font-card";
+      const safeVal = (wm.value || "").replace(/</g, "&lt;");
+      card.innerHTML = `
+        <div class="font-card-head">
+          <div class="font-card-name">${wm.label}</div>
+          <span class="pill">${wm.count}× / ${wm.page_count}p</span>
+        </div>
+        <div class="font-card-sample">"${safeVal}"</div>
+      `;
+      const actions = document.createElement("div");
+      actions.className = "img-card-actions-4";
+
+      const rmAll = document.createElement("button");
+      rmAll.className = "btn btn-danger btn-sm";
+      rmAll.textContent = "Remove All Pages";
+      rmAll.addEventListener("click", () => removeWatermarkItem(wm, "all"));
+
+      const rmPage = document.createElement("button");
+      rmPage.className = "btn btn-ghost btn-sm";
+      rmPage.textContent = "This Page Only";
+      rmPage.addEventListener("click", () => removeWatermarkItem(wm, "page"));
+
+      actions.appendChild(rmAll);
+      actions.appendChild(rmPage);
+      card.appendChild(actions);
+      list.appendChild(card);
+    }
+    toast(`Found ${items.length} removable watermark/stamp pattern(s)!`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function removeWatermarkItem(wm, scope = "all") {
+  if (!state.sid) return;
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/watermarks/remove`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: wm.kind,
+        value: wm.value || "",
+        scope,
+        page_index: state.currentPage,
+        xref: wm.xref || null,
+        bbox: wm.bbox || null,
+        annot_type: wm.annot_type || null,
+      }),
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || "Removal failed");
+    const data = await res.json();
+    updateDocControls(data.info);
+    if (data.removed > 0) {
+      buildThumbnails();
+      await loadPage(state.currentPage);
+      await detectWatermarksAllPages();
+      toast(`Removed ${data.removed} watermark/stamp occurrence(s) transparently!`, "success");
+    } else {
+      toast("No matching occurrences found.", "info");
+    }
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Image / Logo Overlay
 // ---------------------------------------------------------------------------
 
@@ -1093,6 +1180,18 @@ function init() {
   $("qrTransparentBg").addEventListener("change", updateQrPreview);
   $("qrEcLevel").addEventListener("change", updateQrPreview);
   $("qrBorder").addEventListener("input", updateQrPreview);
+
+  $("detectWatermarksBtn").addEventListener("click", detectWatermarksAllPages);
+  $("wmRemoveAllBtn").addEventListener("click", () => {
+    const txt = $("wmCustomText").value.trim();
+    if (!txt) return toast("Enter the watermark text to remove.", "error");
+    removeWatermarkItem({ kind: "text", value: txt }, "all");
+  });
+  $("wmRemovePageBtn").addEventListener("click", () => {
+    const txt = $("wmCustomText").value.trim();
+    if (!txt) return toast("Enter the watermark text to remove.", "error");
+    removeWatermarkItem({ kind: "text", value: txt }, "page");
+  });
 
   syncColorPair("editTextColor", "editTextColorHex");
   syncColorPair("solidBgColor", "solidBgHex");

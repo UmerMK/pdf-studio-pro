@@ -100,6 +100,17 @@ class RemoveBgReq(BaseModel):
     tolerance: int = 32
 
 
+class RemoveWatermarkReq(BaseModel):
+    kind: str  # "annot" | "text" | "image"
+    value: str = ""
+    scope: str = "all"  # "all" | "page"
+    page_index: int = 0
+    xref: Optional[int] = None
+    bbox: Optional[List[float]] = None
+    annot_type: Optional[str] = None
+    case_sensitive: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Static Frontend
 # ---------------------------------------------------------------------------
@@ -408,6 +419,40 @@ def region_export(
         raise HTTPException(404, "Session not found")
     except Exception as exc:
         raise HTTPException(400, f"Region export failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Smart Watermark & Editor Stamp Cleaner APIs
+# ---------------------------------------------------------------------------
+
+@app.get("/api/doc/{sid}/watermarks/detect")
+def watermarks_detect(sid: str):
+    try:
+        return engine.detect_watermarks(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Watermark scan failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/watermarks/remove")
+def watermarks_remove(sid: str, req: RemoveWatermarkReq):
+    try:
+        return engine.remove_watermark(
+            sid=sid,
+            kind=req.kind,
+            value=req.value,
+            scope=req.scope,
+            page_index=req.page_index,
+            xref=req.xref,
+            bbox=req.bbox,
+            annot_type=req.annot_type,
+            case_sensitive=req.case_sensitive,
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Watermark removal failed: {exc}")
 
 
 # ---------------------------------------------------------------------------

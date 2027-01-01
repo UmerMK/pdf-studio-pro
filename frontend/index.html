@@ -130,6 +130,7 @@
           <button class="tab-btn" data-tab="images">Objects <span class="tab-badge" id="imagesCountBadge">0</span></button>
           <button class="tab-btn" data-tab="fonts">Fonts <span class="tab-badge" id="fontsCountBadge">0</span></button>
           <button class="tab-btn" data-tab="qr">QR</button>
+          <button class="tab-btn" data-tab="clean">Clean</button>
         </div>
 
         <!-- TAB 1: Text / Selection Inspector -->
@@ -335,6 +336,31 @@
               <button class="btn btn-accent full" id="applyQrBtn">Place QR on Page</button>
               <button class="btn btn-ghost full hidden" id="cancelQrReplaceBtn">Switch to New QR Mode</button>
             </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: Smart Watermark & Editor Stamp Cleaner -->
+        <section class="tab-pane" id="tab-clean">
+          <div class="pane-intro">
+            <p>Find and remove repeated <strong>editor trial stamps</strong>, <strong>PDF-XChange demo marks</strong>, <strong>DRAFT/SAMPLE</strong> watermarks, or stamp annotations across <strong>all pages in one click</strong> — keeping background logos intact.</p>
+            <button class="btn btn-primary full" id="detectWatermarksBtn">🧹 Scan All Pages for Watermarks</button>
+          </div>
+
+          <div class="divider-h"></div>
+
+          <div class="field">
+            <label for="wmCustomText">Remove Any Text / Stamp (All Pages)</label>
+            <input type="text" id="wmCustomText" placeholder="e.g. PDF-XChange, DEMO, DRAFT..." />
+            <div class="row-2" style="margin-top:8px;">
+              <button class="btn btn-danger btn-sm" id="wmRemoveAllBtn">Remove All Pages</button>
+              <button class="btn btn-ghost btn-sm" id="wmRemovePageBtn">This Page Only</button>
+            </div>
+          </div>
+
+          <div class="divider-h"></div>
+
+          <div id="watermarksList" class="fonts-list">
+            <div class="empty-hint">Click "Scan All Pages for Watermarks" to detect stamps, annotations, and repeated corner watermarks.</div>
           </div>
         </section>
       </aside>

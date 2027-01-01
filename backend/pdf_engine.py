@@ -1411,6 +1411,274 @@ class PDFEngine:
         finally:
             doc.close()
 
+    # -----------------------------------------------------------------------
+    # Smart Watermark & Editor Stamp Cleaner (All Pages in One Click!)
+    # -----------------------------------------------------------------------
+
+    def detect_watermarks(self, sid: str) -> Dict[str, Any]:
+        """
+        Scan the entire PDF for common removable watermarks & editor stamps:
+          1. Stamp / Watermark annotations across pages
+          2. Repeated identical text spans (e.g. trial stamps, DRAFT, headers/footers)
+          3. Known watermark/demo text patterns (e.g. pdf-xchange, tracker-software, demo, trial)
+          4. Repeated small corner stamp images appearing on multiple pages
+        """
+        session = self.get_session(sid)
+        doc = fitz.open(stream=session.doc_bytes, filetype="pdf")
+        try:
+            page_count = len(doc)
+            known_keywords = (
+                "pdf-xchange",
+                "pdfxchange",
+                "tracker-software",
+                "tracker software",
+                "demo",
+                "trial",
+                "evaluation",
+                "unregistered",
+                "watermark",
+                "draft",
+                "sample",
+                "confidential",
+                "do not copy",
+                "created with",
+                "edited with",
+                "click to buy",
+            )
+
+            annot_groups: Dict[str, Dict[str, Any]] = {}
+            text_occurrences: Dict[str, Dict[str, Any]] = {}
+            img_occurrences: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+
+            for p_idx, page in enumerate(doc):
+                # 1. Stamp / Watermark / FreeText annotations
+                annots = page.annots()
+                if annots:
+                    for annot in annots:
+                        atype = annot.type[1] if annot.type else "Annot"
+                        if atype in ("Stamp", "Watermark", "FreeText", "Text"):
+                            info = annot.info or {}
+                            content = (info.get("content") or info.get("subject") or atype).strip()
+                            key = f"{atype}:{content[:40]}"
+                            if key not in annot_groups:
+                                annot_groups[key] = {
+                                    "id": f"wm-annot-{len(annot_groups)}",
+                                    "kind": "annot",
+                                    "label": f"{atype} Annotation",
+                                    "text": content,
+                                    "pages": set(),
+                                    "count": 0,
+                                    "annot_type": atype,
+                                }
+                            annot_groups[key]["pages"].add(p_idx)
+                            annot_groups[key]["count"] += 1
+
+                # 2. Text spans (check keywords + repeated corner/identical text)
+                tdict = page.get_text("dict")
+                pw, ph = page.rect.width, page.rect.height
+                for block in tdict.get("blocks", []):
+                    if block.get("type") != 0:
+                        continue
+                    for line in block.get("lines", []):
+                        line_text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
+                        if not line_text or len(line_text) < 2:
+                            continue
+                        low = line_text.lower()
+                        lb = line.get("bbox", [0, 0, 0, 0])
+                        in_corner_band = (lb[1] < ph * 0.14) or (lb[3] > ph * 0.86)
+                        is_keyword = any(k in low for k in known_keywords)
+
+                        if line_text not in text_occurrences:
+                            text_occurrences[line_text] = {
+                                "text": line_text,
+                                "pages": set(),
+                                "count": 0,
+                                "is_keyword": is_keyword,
+                                "in_corner": in_corner_band,
+                            }
+                        rec = text_occurrences[line_text]
+                        rec["pages"].add(p_idx)
+                        rec["count"] += 1
+                        rec["is_keyword"] = rec["is_keyword"] or is_keyword
+                        rec["in_corner"] = rec["in_corner"] or in_corner_band
+
+                # 3. Small corner stamp images repeated on pages
+                for info in page.get_image_info(xrefs=True):
+                    xref = int(info.get("xref", 0))
+                    if xref <= 0:
+                        continue
+                    bb = info.get("bbox", [0, 0, 0, 0])
+                    rw, rh = bb[2] - bb[0], bb[3] - bb[1]
+                    if rw > pw * 0.45 and rh > ph * 0.45:
+                        continue
+                    in_corner = (bb[1] < ph * 0.18) or (bb[3] > ph * 0.82)
+                    if not in_corner:
+                        continue
+                    sig = (xref, round(bb[0] / 5) * 5, round(bb[1] / 5) * 5)
+                    if sig not in img_occurrences:
+                        img_occurrences[sig] = {
+                            "xref": xref,
+                            "bbox": [round(float(v), 2) for v in bb],
+                            "pages": set(),
+                            "count": 0,
+                        }
+                    img_occurrences[sig]["pages"].add(p_idx)
+                    img_occurrences[sig]["count"] += 1
+
+            candidates: List[Dict[str, Any]] = []
+
+            for g in annot_groups.values():
+                candidates.append(
+                    {
+                        "id": g["id"],
+                        "kind": "annot",
+                        "label": g["label"],
+                        "value": g["text"],
+                        "annot_type": g["annot_type"],
+                        "page_count": len(g["pages"]),
+                        "count": g["count"],
+                        "score": 100 + g["count"],
+                    }
+                )
+
+            for rec in text_occurrences.values():
+                pc = len(rec["pages"])
+                is_repeated = page_count > 1 and pc >= 2 and rec["in_corner"]
+                if not rec["is_keyword"] and not is_repeated:
+                    continue
+                candidates.append(
+                    {
+                        "id": f"wm-txt-{len(candidates)}",
+                        "kind": "text",
+                        "label": "Editor / Keyword Stamp" if rec["is_keyword"] else "Repeated Corner Text",
+                        "value": rec["text"],
+                        "page_count": pc,
+                        "count": rec["count"],
+                        "score": (80 if rec["is_keyword"] else 40) + pc * 5,
+                    }
+                )
+
+            for im in img_occurrences.values():
+                pc = len(im["pages"])
+                if page_count > 1 and pc < 2:
+                    continue
+                if page_count == 1:
+                    continue
+                candidates.append(
+                    {
+                        "id": f"wm-img-{im['xref']}",
+                        "kind": "image",
+                        "label": "Repeated Corner Stamp Image",
+                        "value": f"Image xref #{im['xref']}",
+                        "xref": im["xref"],
+                        "bbox": im["bbox"],
+                        "page_count": pc,
+                        "count": im["count"],
+                        "score": 60 + pc * 5,
+                    }
+                )
+
+            candidates.sort(key=lambda x: -x["score"])
+            return {"total_pages": page_count, "watermarks": candidates[:40]}
+        finally:
+            doc.close()
+
+    def remove_watermark(
+        self,
+        sid: str,
+        kind: str,
+        value: str,
+        scope: str = "all",
+        page_index: int = 0,
+        xref: Optional[int] = None,
+        bbox: Optional[List[float]] = None,
+        annot_type: Optional[str] = None,
+        case_sensitive: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Remove a watermark/stamp cleanly across the whole PDF (or just the current page)
+        WITHOUT painting white boxes over underlying logos, text, or graphics.
+        """
+        session = self.get_session(sid)
+        doc = fitz.open(stream=session.doc_bytes, filetype="pdf")
+        try:
+            target_pages = [doc[page_index]] if scope == "page" else list(doc)
+            removed_count = 0
+
+            for page in target_pages:
+                if kind == "annot":
+                    annots = list(page.annots() or [])
+                    for annot in annots:
+                        atype = annot.type[1] if annot.type else ""
+                        if annot_type and atype != annot_type:
+                            continue
+                        info = annot.info or {}
+                        content = (info.get("content") or info.get("subject") or atype).strip()
+                        if not value or value.lower() in content.lower():
+                            page.delete_annot(annot)
+                            removed_count += 1
+
+                elif kind == "text":
+                    needle = value if case_sensitive else value.lower()
+                    if not needle.strip():
+                        continue
+                    tdict = page.get_text("dict")
+                    rects_to_redact: List[fitz.Rect] = []
+                    for block in tdict.get("blocks", []):
+                        if block.get("type") != 0:
+                            continue
+                        for line in block.get("lines", []):
+                            spans = line.get("spans", [])
+                            line_str = "".join(s.get("text", "") for s in spans)
+                            cmp_line = line_str if case_sensitive else line_str.lower()
+                            if needle in cmp_line:
+                                # Redact matching full line or exact matching spans transparently
+                                exact_span_hits = [
+                                    s for s in spans
+                                    if needle in (s.get("text", "") if case_sensitive else s.get("text", "").lower())
+                                ]
+                                targets = exact_span_hits if exact_span_hits else spans
+                                for sp in targets:
+                                    x0, y0, x1, y1 = sp["bbox"]
+                                    rects_to_redact.append(fitz.Rect(x0 - 0.5, y0 + 0.3, x1 + 0.5, y1 - 0.3))
+                                    removed_count += 1
+
+                    if rects_to_redact:
+                        for r in rects_to_redact:
+                            page.add_redact_annot(r, fill=None)
+                        page.apply_redactions(
+                            images=fitz.PDF_REDACT_IMAGE_NONE,
+                            graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                            text=fitz.PDF_REDACT_TEXT_REMOVE,
+                        )
+
+                elif kind == "image":
+                    matched = False
+                    for info in page.get_image_info(xrefs=True):
+                        if xref and int(info.get("xref", 0)) == xref:
+                            r = fitz.Rect(info["bbox"])
+                            page.add_redact_annot(r, fill=None)
+                            matched = True
+                            removed_count += 1
+                    if not matched and bbox:
+                        page.add_redact_annot(fitz.Rect(*bbox), fill=None)
+                        matched = True
+                        removed_count += 1
+                    if matched:
+                        page.apply_redactions(
+                            images=fitz.PDF_REDACT_IMAGE_REMOVE,
+                            graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                            text=fitz.PDF_REDACT_TEXT_NONE,
+                        )
+
+            if removed_count > 0:
+                new_bytes = doc.tobytes(garbage=3, deflate=True)
+                session.push_state(new_bytes)
+
+            return {"removed": removed_count, "info": self.get_document_info(sid)}
+        finally:
+            doc.close()
+
     def register_custom_font(self, sid: str, filename: str, font_bytes: bytes) -> Dict[str, Any]:
         session = self.get_session(sid)
         safe_fn = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
