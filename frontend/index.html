@@ -276,11 +276,10 @@
             <div class="rc-title">Custom Region Selected</div>
             <div class="rc-sub" id="regionCoordsLabel">—</div>
             <div class="rc-actions">
-              <button class="btn btn-primary btn-sm" id="regionDeepRemoveBtn" title="Removes scattered letters & vector stamp ONLY — keeps background color and logos 100% untouched!">🛡 Deep Remove (Keep Logo)</button>
-              <button class="btn btn-ghost btn-sm" id="regionInpaintBtn" title="Only for flat scanned pictures">Inpaint (Scan Only)</button>
-              <button class="btn btn-danger btn-sm" id="regionCutBtn">Transparent Cut</button>
+              <button class="btn btn-primary btn-sm" id="regionDeepRemoveBtn" title="Removes scattered letters & vector stamp ONLY — keeps background color and logos 100% untouched!">🛡 Deep Remove</button>
               <button class="btn btn-accent btn-sm" id="regionQrBtn">Replace w/ QR</button>
               <button class="btn btn-ghost btn-sm" id="regionExportBtn">Save PNG</button>
+              <button class="btn btn-danger btn-sm" id="regionCutBtn">Transparent Cut</button>
             </div>
             <button class="btn btn-ghost btn-sm full" id="regionClearBtn" style="margin-top:6px;">Clear Region</button>
           </div>
@@ -380,9 +379,9 @@
         <!-- TAB 5: Intelligent Watermark Inspector -->
         <section class="tab-pane" id="tab-clean">
           <div class="pane-intro">
-            <p><strong>Smart Watermark Inspector</strong> analyzes PDF revision history (<code>%%EOF</code>), timestamps, font mismatch, rotation &amp; signatures — without touching normal body text.</p>
-            <button class="btn btn-primary full" id="detectWatermarksBtn">🔍 Inspect All Pages &amp; Timeline</button>
-            <button class="btn btn-accent full" id="adobeSpecCleanBtn" style="margin-top:6px;" title="Lossless PDF-spec removal: /Artifact /Subtype /Watermark, Form XObjects & OCG layers (same method as Adobe Acrobat)">⚡ Lossless Clean (PDF Spec / Adobe Method)</button>
+            <button class="btn btn-accent full" id="adobeSpecCleanBtn" style="padding:10px 12px; font-size:13px;" title="Lossless PDF-spec removal: /Artifact /Subtype /Watermark, Form XObjects & OCG layers (same method as Adobe Acrobat)">⚡ One-Click Lossless Clean (Adobe Spec)</button>
+            <p class="muted" style="margin-top:6px;">Removes official PDF watermark layers (<code>/Artifact</code>, <code>Form XObject</code>, <code>OCG</code>) instantly with zero quality loss.</p>
+            <button class="btn btn-primary full" id="detectWatermarksBtn" style="margin-top:8px;">🔍 Inspect All Pages &amp; Timeline</button>
             <div class="wm-legend">
               <span><i style="background:#3b82f6"></i>Editor</span>
               <span><i style="background:#f59e0b"></i>User</span>

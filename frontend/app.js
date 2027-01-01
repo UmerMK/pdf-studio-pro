@@ -31,6 +31,7 @@ const state = {
   layers: [],
   selectedLayerId: null,
   multiSelectedLayerIds: new Set(),
+  lockedLayerIds: new Set(),
   dragLayerState: null,
 };
 
@@ -268,16 +269,32 @@ function renderImageOverlay() {
 
   const scaleX = pageImage.clientWidth / state.pageWidthPt;
   const scaleY = pageImage.clientHeight / state.pageHeightPt;
+  const pageArea = state.pageWidthPt * state.pageHeightPt;
 
-  for (const obj of getFilteredObjects()) {
+  // Sort smallest / foreground objects on TOP so huge background logos NEVER steal clicks!
+  const sorted = [...getFilteredObjects()].sort((a, b) => {
+    const areaA = (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]);
+    const areaB = (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1]);
+    return areaB - areaA;
+  });
+
+  for (const obj of sorted) {
     const [x0, y0, x1, y1] = obj.bbox;
+    const objArea = (x1 - x0) * (y1 - y0);
+    const isLargeBg = obj.kind === "image" && objArea / Math.max(pageArea, 1) > 0.45;
     const box = document.createElement("div");
     box.className = `img-box ${obj.kind} ${state.selectedObjectId === obj.id ? "selected" : ""}`;
     box.style.left = `${x0 * scaleX}px`;
     box.style.top = `${y0 * scaleY}px`;
     box.style.width = `${Math.max(10, (x1 - x0) * scaleX)}px`;
     box.style.height = `${Math.max(10, (y1 - y0) * scaleY)}px`;
-    box.title = `${obj.label} (${obj.width_pt}×${obj.height_pt}pt)`;
+    // Adobe-style: large background layers don't intercept clicks when foreground items exist!
+    if (isLargeBg && !showOutlines) {
+      box.style.pointerEvents = "none";
+    }
+    box.title = isLargeBg
+      ? `${obj.label} (Background — select from Objects/Layers tab)`
+      : `${obj.label} (${obj.width_pt}×${obj.height_pt}pt)`;
     box.addEventListener("click", (e) => {
       if (state.tool !== "select") return;
       e.stopPropagation();
@@ -1117,9 +1134,10 @@ function renderLayerHighlights() {
   const activeSet = new Set(state.multiSelectedLayerIds);
   if (state.selectedLayerId) activeSet.add(state.selectedLayerId);
 
+  // Adobe-style: unlocked foreground layers are draggable; locked base/background layers ignore clicks!
   const toDraw =
     state.tool === "move"
-      ? state.layers
+      ? state.layers.filter((l) => !state.lockedLayerIds.has(l.id))
       : state.layers.filter((l) => activeSet.has(l.id));
 
   for (const l of toDraw) {
@@ -1131,7 +1149,8 @@ function renderLayerHighlights() {
     box.style.top = `${y0 * scaleY}px`;
     box.style.width = `${Math.max(12, (x1 - x0) * scaleX)}px`;
     box.style.height = `${Math.max(12, (y1 - y0) * scaleY)}px`;
-    box.style.opacity = isSelected ? "1" : "0.4";
+    box.style.zIndex = String(10 + (l.z_index || 0));
+    box.style.opacity = isSelected ? "1" : "0.45";
     box.style.borderColor = isSelected ? "#38bdf8" : "#94a3b8";
     box.title = `Drag to move: ${l.label}`;
 
@@ -1249,6 +1268,8 @@ async function loadLayersPanel() {
     const layers = data.layers || [];
     state.layers = layers;
     state.multiSelectedLayerIds.clear();
+    // Adobe-style auto-lock: base/background layers are locked by default so clicks hit foreground items first!
+    state.lockedLayerIds = new Set(layers.filter((l) => l.protects_base).map((l) => l.id));
     updateMultiMoveBar();
     renderLayerHighlights();
 
@@ -1285,9 +1306,22 @@ async function loadLayersPanel() {
       chkLabel.appendChild(chk);
       chkLabel.appendChild(document.createTextNode(`Select Z${l.z_index}`));
       checkRow.appendChild(chkLabel);
-      const hint = document.createElement("span");
-      hint.textContent = "Click to locate";
-      checkRow.appendChild(hint);
+
+      const lockBtn = document.createElement("button");
+      const isLocked = state.lockedLayerIds.has(l.id);
+      lockBtn.className = "btn btn-ghost btn-sm";
+      lockBtn.style.cssText = "padding:1px 6px; font-size:10px;";
+      lockBtn.textContent = isLocked ? "🔒 Locked" : "🔓 Unlocked";
+      lockBtn.title = "Lock/Unlock layer (locked layers ignore mouse clicks on the page)";
+      lockBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.lockedLayerIds.has(l.id)) state.lockedLayerIds.delete(l.id);
+        else state.lockedLayerIds.add(l.id);
+        renderLayerHighlights();
+        const nowLocked = state.lockedLayerIds.has(l.id);
+        lockBtn.textContent = nowLocked ? "🔒 Locked" : "🔓 Unlocked";
+      });
+      checkRow.appendChild(lockBtn);
       card.appendChild(checkRow);
 
       const top = document.createElement("div");
@@ -1638,9 +1672,6 @@ function init() {
 
   $("regionDeepRemoveBtn").addEventListener("click", () => {
     if (state.customRegion) runDeepRemoveStamp(state.customRegion, true, true);
-  });
-  $("regionInpaintBtn").addEventListener("click", () => {
-    if (state.customRegion) runSmartErase(state.customRegion, "inpaint");
   });
   $("regionCutBtn").addEventListener("click", () => {
     if (state.customRegion) runSmartErase(state.customRegion, "transparent");
