@@ -228,6 +228,7 @@ async function loadPage(index) {
   renderWatermarkOverlay();
   renderFontsInventory();
   renderImagesInventory();
+  loadLayersPanel();
   zoomLabel.textContent = `${Math.round((state.zoom / 1.4) * 100)}%`;
 }
 
@@ -1059,6 +1060,146 @@ async function removeWatermarkItem(wm, scope = "all") {
 }
 
 // ---------------------------------------------------------------------------
+// Layers (Z-Order, Overlap Awareness & Safe Move)
+// ---------------------------------------------------------------------------
+
+async function loadLayersPanel() {
+  if (!state.sid) return;
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/page/${state.currentPage}/layers`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = $("layersList");
+    list.innerHTML = "";
+    const layers = data.layers || [];
+    if (!layers.length) {
+      list.innerHTML = '<div class="empty-hint">No layers detected on this page.</div>';
+      return;
+    }
+
+    for (const l of layers) {
+      const card = document.createElement("div");
+      card.className = "wm-card";
+      card.style.borderLeftColor = l.overlaps_below ? "#f59e0b" : l.kind === "image" ? "#3b82f6" : "#10b981";
+      const badge = l.overlaps_below
+        ? '<span class="wm-later-badge" style="background:rgba(245,158,11,0.22);color:#fcd34d;">Above Logo</span>'
+        : l.protects_base
+        ? '<span class="wm-later-badge">Base Layer</span>'
+        : "";
+      const safeLabel = (l.label || "").replace(/</g, "&lt;");
+      card.innerHTML = `
+        <div class="img-card-top">
+          <div class="img-thumb-wrap">${l.thumbnail ? `<img src="${l.thumbnail}" alt="layer" />` : l.kind.toUpperCase()}</div>
+          <div class="img-card-meta">
+            <strong>Z${l.z_index} · ${l.role}${badge}</strong>
+            <div>"${safeLabel}"</div>
+            <div>${l.kind === "image" ? (l.has_alpha ? "Has Alpha Transparency" : "Image") : `${l.size}pt`}</div>
+          </div>
+        </div>
+      `;
+
+      const controls = document.createElement("div");
+      controls.style.cssText = "display:grid; grid-template-columns:repeat(4,1fr) auto; gap:4px;";
+      const step = () => parseFloat($("moveStepPt").value) || 12;
+
+      const makeMoveBtn = (label, dxFn, dyFn, title) => {
+        const b = document.createElement("button");
+        b.className = "btn btn-ghost btn-sm";
+        b.textContent = label;
+        b.title = title;
+        b.addEventListener("click", () => moveLayerBy(l, dxFn(step()), dyFn(step())));
+        return b;
+      };
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-danger btn-sm";
+      delBtn.textContent = "✕";
+      delBtn.title = "Safely remove ONLY this layer (keeps background & logo intact)";
+      delBtn.addEventListener("click", () => deleteSingleLayerSafely(l));
+
+      controls.appendChild(makeMoveBtn("←", (s) => -s, () => 0, "Move left"));
+      controls.appendChild(makeMoveBtn("→", (s) => s, () => 0, "Move right"));
+      controls.appendChild(makeMoveBtn("↑", () => 0, (s) => -s, "Move up"));
+      controls.appendChild(makeMoveBtn("↓", () => 0, (s) => s, "Move down"));
+      controls.appendChild(delBtn);
+
+      card.appendChild(controls);
+      list.appendChild(card);
+    }
+  } catch (_) {}
+}
+
+async function moveLayerBy(layer, dx, dy) {
+  if (!state.sid) return;
+  try {
+    const endpoint = layer.kind === "image" ? "move-image" : "move-text";
+    const body =
+      layer.kind === "image"
+        ? { page_index: state.currentPage, xref: layer.xref, old_bbox: layer.bbox, dx, dy }
+        : {
+            page_index: state.currentPage,
+            old_bbox: layer.bbox,
+            origin: layer.origin,
+            text: layer.text,
+            font: layer.font,
+            font_size: layer.size,
+            color_hex: layer.color,
+            dx,
+            dy,
+          };
+    const res = await fetch(`/api/doc/${state.sid}/layers/${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || "Move failed");
+    updateDocControls(await res.json());
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    toast("Layer moved transparently!", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function deleteSingleLayerSafely(layer) {
+  if (!state.sid) return;
+  try {
+    if (layer.kind === "image") {
+      const res = await fetch(`/api/doc/${state.sid}/delete-image`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page_index: state.currentPage, xref: layer.xref, bbox: layer.bbox }),
+      });
+      if (!res.ok) throw new Error((await res.json()).detail || "Delete failed");
+      updateDocControls(await res.json());
+    } else {
+      const res = await fetch(`/api/doc/${state.sid}/edit-text`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          page_index: state.currentPage,
+          bbox: layer.bbox,
+          origin: layer.origin,
+          new_text: "",
+          font_id: "base14:helv",
+          font_size: layer.size,
+          color_hex: layer.color,
+          remove_mode: "transparent",
+        }),
+      });
+      if (!res.ok) throw new Error((await res.json()).detail || "Delete failed");
+      updateDocControls(await res.json());
+    }
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    toast("Layer removed safely — background & logos untouched!", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Before/After Compare & Transparency Preservation Validation
 // ---------------------------------------------------------------------------
 
@@ -1330,6 +1471,7 @@ function init() {
   $("qrEcLevel").addEventListener("change", updateQrPreview);
   $("qrBorder").addEventListener("input", updateQrPreview);
 
+  $("refreshLayersBtn").addEventListener("click", loadLayersPanel);
   $("detectWatermarksBtn").addEventListener("click", detectWatermarksAllPages);
   $("showWmOverlayToggle").addEventListener("change", renderWatermarkOverlay);
   $("wmRemoveVerifiedBtn").addEventListener("click", removeVerifiedBranding);

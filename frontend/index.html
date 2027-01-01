@@ -129,6 +129,7 @@
       <aside class="sidebar-right">
         <div class="tabs">
           <button class="tab-btn active" data-tab="edit">Edit</button>
+          <button class="tab-btn" data-tab="layers">Layers</button>
           <button class="tab-btn" data-tab="images">Objects <span class="tab-badge" id="imagesCountBadge">0</span></button>
           <button class="tab-btn" data-tab="fonts">Fonts <span class="tab-badge" id="fontsCountBadge">0</span></button>
           <button class="tab-btn" data-tab="qr">QR</button>
@@ -219,6 +220,25 @@
               <button class="btn btn-danger full hidden" id="deleteTextBtn">Delete Text (Keep Background)</button>
               <button class="btn btn-ghost full" id="cancelEditBtn">Cancel</button>
             </div>
+          </div>
+        </section>
+
+        <!-- TAB: Layers (Z-Order & Safe Move) -->
+        <section class="tab-pane" id="tab-layers">
+          <div class="pane-intro">
+            <p>True top-to-bottom <strong>Layers (Z-Order)</strong>. Move any logo, image, or text safely — or delete <em>only</em> an overlay above your logo without harming what's underneath or the background color.</p>
+            <div class="row-2">
+              <div class="field" style="margin-bottom:0;">
+                <label for="moveStepPt">Move Step (pt)</label>
+                <input type="number" id="moveStepPt" value="12" min="1" max="200" />
+              </div>
+              <div class="field" style="margin-bottom:0; display:flex; align-items:flex-end;">
+                <button class="btn btn-primary full btn-sm" id="refreshLayersBtn">Refresh Layers</button>
+              </div>
+            </div>
+          </div>
+          <div id="layersList" class="fonts-list">
+            <div class="empty-hint">Open a PDF to view and move layers.</div>
           </div>
         </section>
 

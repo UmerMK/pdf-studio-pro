@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from layers_engine import LayersEngine
 from pdf_engine import PDFEngine
 from transparency_engine import TransparencyEngine
 from watermark_inspector import WatermarkInspector
@@ -22,10 +23,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 TEMP_DIR = BASE_DIR / ".runtime_cache"
 
-app = FastAPI(title="PDF Studio Pro", version="2.1.0")
+app = FastAPI(title="PDF Studio Pro", version="2.2.0")
 engine = PDFEngine(temp_dir=TEMP_DIR)
 wm_inspector = WatermarkInspector()
 transparency_engine = TransparencyEngine()
+layers_engine = LayersEngine()
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +121,26 @@ class RemoveWatermarkReq(BaseModel):
 
 class RemoveVerifiedBrandingReq(BaseModel):
     user_confirmed_permission: bool = False
+
+
+class MoveImageReq(BaseModel):
+    page_index: int
+    xref: int
+    old_bbox: List[float]
+    dx: float = 0.0
+    dy: float = 0.0
+
+
+class MoveTextReq(BaseModel):
+    page_index: int
+    old_bbox: List[float]
+    origin: List[float]
+    text: str
+    font: str = ""
+    font_size: float = 12.0
+    color_hex: str = "#000000"
+    dx: float = 0.0
+    dy: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +526,64 @@ def watermarks_remove_verified(sid: str, req: RemoveVerifiedBrandingReq):
         raise HTTPException(404, "Session not found")
     except Exception as exc:
         raise HTTPException(500, f"Verified branding removal failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Layers (Z-Order) & Move Object APIs
+# ---------------------------------------------------------------------------
+
+@app.get("/api/doc/{sid}/page/{page_index}/layers")
+def get_layers(sid: str, page_index: int):
+    try:
+        session = engine.get_session(sid)
+        return layers_engine.get_page_layers(session.doc_bytes, page_index)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Layers scan failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/layers/move-image")
+def move_image(sid: str, req: MoveImageReq):
+    try:
+        session = engine.get_session(sid)
+        x0, y0, x1, y1 = req.old_bbox
+        new_bbox = [x0 + req.dx, y0 + req.dy, x1 + req.dx, y1 + req.dy]
+        new_bytes = layers_engine.move_image_layer(
+            session.doc_bytes, req.page_index, req.xref, req.old_bbox, new_bbox
+        )
+        session.push_state(new_bytes)
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Move image failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/layers/move-text")
+def move_text(sid: str, req: MoveTextReq):
+    try:
+        session = engine.get_session(sid)
+        match = engine.match_best_font(req.font, 0, session)
+        fontname, fontfile = engine.resolve_font_for_insert(match["id"], session)
+        new_bytes = layers_engine.move_text_layer(
+            session.doc_bytes,
+            req.page_index,
+            req.old_bbox,
+            req.text,
+            fontname,
+            fontfile,
+            req.font_size,
+            req.color_hex,
+            req.origin[0] + req.dx,
+            req.origin[1] + req.dy,
+        )
+        session.push_state(new_bytes)
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Move text failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
