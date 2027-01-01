@@ -1,0 +1,1133 @@
+/**
+ * PDF Studio Pro - Interactive Frontend Controller
+ * Connects directly to the PyMuPDF content-stream engine for:
+ *  - True transparent text editing (fill=None, zero white box over logos)
+ *  - Smart font detection, auto-matching & global page replacement
+ *  - Automatic QR code detection, old-color sampling, replacement & creation
+ */
+
+const state = {
+  sid: null,
+  docInfo: null,
+  currentPage: 0,
+  zoom: 1.4,
+  pageWidthPt: 595,
+  pageHeightPt: 842,
+  tool: "select", // "select" | "add-text" | "qr"
+  spans: [],
+  fontsInventory: [],
+  pageObjects: [],
+  objectFilter: "all",
+  selectedObjectId: null,
+  customRegion: null, // [x0, y0, x1, y1] in PDF points
+  isDraggingRegion: false,
+  dragStartPx: null,
+  availableFonts: [],
+  selectedSpan: null,
+  addTextPoint: null, // {x, y} in PDF points
+  detectedQRs: [],
+  selectedQR: null, // detected QR object when replacing
+};
+
+// DOM Refs
+const $ = (id) => document.getElementById(id);
+
+const welcomeCard = $("welcomeCard");
+const canvasStage = $("canvasStage");
+const pageWrapper = $("pageWrapper");
+const pageImage = $("pageImage");
+const imageOverlay = $("imageOverlay");
+const textOverlay = $("textOverlay");
+const qrOverlay = $("qrOverlay");
+const drawBox = $("drawBox");
+const pagesList = $("pagesList");
+const pageCountPill = $("pageCountPill");
+const docNameBadge = $("docNameBadge");
+const downloadBtn = $("downloadBtn");
+const undoBtn = $("undoBtn");
+const redoBtn = $("redoBtn");
+const zoomLabel = $("zoomLabel");
+
+// ---------------------------------------------------------------------------
+// Toasts & Helpers
+// ---------------------------------------------------------------------------
+
+function toast(msg, type = "info") {
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  $("toastContainer").appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function syncColorPair(pickerId, hexId) {
+  const picker = $(pickerId);
+  const hex = $(hexId);
+  picker.addEventListener("input", () => {
+    hex.value = picker.value;
+    if (pickerId.startsWith("qr")) updateQrPreview();
+  });
+  hex.addEventListener("input", () => {
+    if (/^#[0-9a-fA-F]{6}$/.test(hex.value.trim())) {
+      picker.value = hex.value.trim();
+      if (pickerId.startsWith("qr")) updateQrPreview();
+    }
+  });
+}
+
+function switchTab(name) {
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === name);
+  });
+  document.querySelectorAll(".tab-pane").forEach((p) => {
+    p.classList.toggle("active", p.id === `tab-${name}`);
+  });
+}
+
+function setTool(tool) {
+  state.tool = tool;
+  document.querySelectorAll(".tool-btn[data-tool]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tool === tool);
+  });
+  pageWrapper.style.cursor = tool === "region" ? "crosshair" : "default";
+  if (tool === "qr") switchTab("qr");
+  if (tool === "select") switchTab("edit");
+  if (tool === "region") {
+    switchTab("images");
+    toast("Drag a box around ANY object (even inside a picture)!", "info");
+  }
+  if (tool === "add-text") {
+    switchTab("edit");
+    toast("Click anywhere on the PDF page to add transparent text.", "info");
+  }
+}
+
+function updateDocControls(info) {
+  state.docInfo = info;
+  docNameBadge.textContent = info.filename;
+  pageCountPill.textContent = info.page_count;
+  downloadBtn.disabled = false;
+  undoBtn.disabled = !info.can_undo;
+  redoBtn.disabled = !info.can_redo;
+}
+
+// ---------------------------------------------------------------------------
+// PDF Upload & Loading
+// ---------------------------------------------------------------------------
+
+async function handlePdfUpload(file) {
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  toast(`Loading "${file.name}"...`, "info");
+
+  try {
+    const res = await fetch("/api/upload", { method: "POST", body: fd });
+    if (!res.ok) throw new Error((await res.json()).detail || "Upload failed");
+    const info = await res.json();
+    state.sid = info.session_id;
+    state.currentPage = 0;
+    state.selectedSpan = null;
+    state.selectedQR = null;
+    state.detectedQRs = [];
+    updateDocControls(info);
+
+    welcomeCard.classList.add("hidden");
+    canvasStage.classList.remove("hidden");
+
+    await loadAvailableFonts();
+    buildThumbnails();
+    await loadPage(0);
+    toast("PDF loaded! Click any text to edit transparently.", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function loadAvailableFonts() {
+  if (!state.sid) return;
+  const res = await fetch(`/api/doc/${state.sid}/fonts`);
+  const data = await res.json();
+  state.availableFonts = data.fonts || [];
+  const select = $("editFontSelect");
+  select.innerHTML = "";
+  for (const f of state.availableFonts) {
+    const opt = document.createElement("option");
+    opt.value = f.id;
+    opt.textContent = f.name;
+    select.appendChild(opt);
+  }
+}
+
+function buildThumbnails() {
+  pagesList.innerHTML = "";
+  if (!state.docInfo) return;
+  for (const p of state.docInfo.pages) {
+    const card = document.createElement("div");
+    card.className = `page-thumb ${p.index === state.currentPage ? "active" : ""}`;
+    card.dataset.page = p.index;
+    const img = document.createElement("img");
+    img.src = `/api/doc/${state.sid}/page/${p.index}/render?zoom=0.25&t=${Date.now()}`;
+    const label = document.createElement("span");
+    label.textContent = `Page ${p.index + 1}`;
+    card.appendChild(img);
+    card.appendChild(label);
+    card.addEventListener("click", () => loadPage(p.index));
+    pagesList.appendChild(card);
+  }
+}
+
+async function loadPage(index) {
+  if (!state.sid) return;
+  state.currentPage = index;
+  state.selectedSpan = null;
+  state.selectedQR = null;
+
+  document.querySelectorAll(".page-thumb").forEach((el) => {
+    el.classList.toggle("active", Number(el.dataset.page) === index);
+  });
+
+  // Render crisp image directly from MuPDF engine
+  const imgUrl = `/api/doc/${state.sid}/page/${index}/render?zoom=${state.zoom}&t=${Date.now()}`;
+  await new Promise((resolve) => {
+    pageImage.onload = resolve;
+    pageImage.src = imgUrl;
+  });
+
+  // Fetch exact text spans, font inventory & ALL smart objects (raster + vector + sub-objects)
+  const [spansRes, objRes] = await Promise.all([
+    fetch(`/api/doc/${state.sid}/page/${index}/spans`),
+    fetch(`/api/doc/${state.sid}/page/${index}/objects`),
+  ]);
+  const data = await spansRes.json();
+  const objData = await objRes.json();
+  state.pageWidthPt = data.width;
+  state.pageHeightPt = data.height;
+  state.spans = data.spans || [];
+  state.fontsInventory = data.fonts || [];
+  state.pageObjects = objData.objects || [];
+  state.selectedObjectId = null;
+  state.customRegion = null;
+  drawBox.classList.add("hidden");
+  $("regionActionCard").classList.add("hidden");
+
+  if (objData.counts) {
+    $("cntAll").textContent = objData.counts.all;
+    $("cntImage").textContent = objData.counts.image;
+    $("cntVector").textContent = objData.counts.vector;
+    $("cntSub").textContent = objData.counts.sub;
+  }
+
+  renderImageOverlay();
+  renderTextOverlay();
+  renderQrOverlay();
+  renderFontsInventory();
+  renderImagesInventory();
+  zoomLabel.textContent = `${Math.round((state.zoom / 1.4) * 100)}%`;
+}
+
+function clearAllSelections() {
+  state.selectedSpan = null;
+  state.addTextPoint = null;
+  state.selectedObjectId = null;
+  state.customRegion = null;
+  drawBox.classList.add("hidden");
+  $("regionActionCard").classList.add("hidden");
+  document.querySelectorAll(".span-box.selected, .img-box.selected, .img-card.active").forEach((el) => {
+    el.classList.remove("selected", "active");
+  });
+  closeEditForm();
+  if (state.selectedQR) cancelQrReplace();
+}
+
+function getFilteredObjects() {
+  if (state.objectFilter === "all") return state.pageObjects;
+  return state.pageObjects.filter((o) => o.kind === state.objectFilter);
+}
+
+function renderImageOverlay() {
+  imageOverlay.innerHTML = "";
+  const showOutlines = $("showImageBoxesToggle").checked;
+  imageOverlay.classList.toggle("show-img-outlines", showOutlines);
+
+  const scaleX = pageImage.clientWidth / state.pageWidthPt;
+  const scaleY = pageImage.clientHeight / state.pageHeightPt;
+
+  for (const obj of getFilteredObjects()) {
+    const [x0, y0, x1, y1] = obj.bbox;
+    const box = document.createElement("div");
+    box.className = `img-box ${obj.kind} ${state.selectedObjectId === obj.id ? "selected" : ""}`;
+    box.style.left = `${x0 * scaleX}px`;
+    box.style.top = `${y0 * scaleY}px`;
+    box.style.width = `${Math.max(10, (x1 - x0) * scaleX)}px`;
+    box.style.height = `${Math.max(10, (y1 - y0) * scaleY)}px`;
+    box.title = `${obj.label} (${obj.width_pt}×${obj.height_pt}pt)`;
+    box.addEventListener("click", (e) => {
+      if (state.tool !== "select") return;
+      e.stopPropagation();
+      state.selectedObjectId = obj.id;
+      closeEditForm();
+      renderImageOverlay();
+      renderImagesInventory();
+      switchTab("images");
+    });
+    imageOverlay.appendChild(box);
+  }
+}
+
+async function runSmartErase(bbox, mode = "inpaint") {
+  try {
+    toast(mode === "inpaint" ? "Smart-erasing & reconstructing background..." : "Cutting transparently...", "info");
+    const res = await fetch(`/api/doc/${state.sid}/smart-erase`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page_index: state.currentPage, bbox, mode }),
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || "Smart erase failed");
+    updateDocControls(await res.json());
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    toast(mode === "inpaint" ? "Erased seamlessly!" : "Removed transparently!", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function openRegionInQrStudio(bbox) {
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/region-colors`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page_index: state.currentPage, bbox }),
+    });
+    const colors = res.ok ? await res.json() : { fg_color: "#000000", bg_color: "#ffffff" };
+    state.selectedQR = { id: 99, data: "", bbox, fg_color: colors.fg_color, bg_color: colors.bg_color };
+    $("qrModeBadge").textContent = "Replacing Selected Region w/ QR";
+    $("qrFgColor").value = colors.fg_color;
+    $("qrFgHex").value = colors.fg_color;
+    $("qrBgColor").value = colors.bg_color;
+    $("qrBgHex").value = colors.bg_color;
+    $("qrTransparentBg").checked = false;
+    $("applyQrBtn").textContent = "Replace Region w/ QR";
+    $("cancelQrReplaceBtn").classList.remove("hidden");
+    switchTab("qr");
+    updateQrPreview();
+    toast(`Sampled colors (${colors.fg_color} on ${colors.bg_color})! Enter QR link & click Replace.`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function renderImagesInventory() {
+  const container = $("imagesInventory");
+  const list = getFilteredObjects();
+  $("imagesCountBadge").textContent = state.pageObjects.length;
+  container.innerHTML = "";
+
+  if (!list.length) {
+    container.innerHTML = '<div class="empty-hint">No objects found in this category.</div>';
+    return;
+  }
+
+  for (const obj of list) {
+    const card = document.createElement("div");
+    card.className = `img-card ${state.selectedObjectId === obj.id ? "active" : ""}`;
+
+    const top = document.createElement("div");
+    top.className = "img-card-top";
+    const subMeta =
+      obj.kind === "image"
+        ? `${obj.width_px}×${obj.height_px}px · xref ${obj.xref}`
+        : obj.kind === "vector"
+        ? `${obj.path_count} vector paths`
+        : "Detected inside picture";
+    top.innerHTML = `
+      <div class="img-thumb-wrap">${obj.thumbnail ? `<img src="${obj.thumbnail}" alt="obj" />` : "OBJ"}</div>
+      <div class="img-card-meta">
+        <span class="obj-kind-pill ${obj.kind}">${obj.kind === "sub" ? "Inside Pic" : obj.kind}</span>
+        <strong>${obj.label}</strong>
+        <div>${subMeta}</div>
+        <div>Box: ${obj.width_pt} × ${obj.height_pt} pt</div>
+      </div>
+    `;
+    top.style.cursor = "pointer";
+    top.addEventListener("click", () => {
+      state.selectedObjectId = obj.id;
+      $("showImageBoxesToggle").checked = true;
+      renderImageOverlay();
+      renderImagesInventory();
+    });
+
+    const actions = document.createElement("div");
+    actions.className = "img-card-actions-4";
+
+    if (obj.kind === "image" && obj.xref > 0) {
+      const replaceLabel = document.createElement("label");
+      replaceLabel.className = "btn btn-primary btn-sm file-btn";
+      replaceLabel.textContent = "Replace";
+      const fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.accept = "image/png,image/jpeg,image/webp";
+      fileInput.hidden = true;
+      fileInput.addEventListener("change", async (e) => {
+        const f = e.target.files[0];
+        if (!f) return;
+        const fd = new FormData();
+        fd.append("file", f);
+        try {
+          const res = await fetch(
+            `/api/doc/${state.sid}/replace-image?page_index=${state.currentPage}&xref=${obj.xref}`,
+            { method: "POST", body: fd }
+          );
+          if (!res.ok) throw new Error((await res.json()).detail || "Replace failed");
+          updateDocControls(await res.json());
+          buildThumbnails();
+          await loadPage(state.currentPage);
+          toast("Image replaced cleanly inside exact original frame!", "success");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+      replaceLabel.appendChild(fileInput);
+
+      const noBgBtn = document.createElement("button");
+      noBgBtn.className = "btn btn-ghost btn-sm";
+      noBgBtn.textContent = "No White BG";
+      noBgBtn.addEventListener("click", async () => {
+        try {
+          const res = await fetch(`/api/doc/${state.sid}/remove-white-bg`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ page_index: state.currentPage, xref: obj.xref, tolerance: 34 }),
+          });
+          if (!res.ok) throw new Error((await res.json()).detail || "Remove BG failed");
+          updateDocControls(await res.json());
+          await loadPage(state.currentPage);
+          toast("White background removed (transparent in-place)!", "success");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+
+      const exportBtn = document.createElement("a");
+      exportBtn.className = "btn btn-ghost btn-sm";
+      exportBtn.textContent = "Save";
+      exportBtn.href = `/api/doc/${state.sid}/image/${obj.xref}/download`;
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-danger btn-sm";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        try {
+          const res = await fetch(`/api/doc/${state.sid}/delete-image`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ page_index: state.currentPage, xref: obj.xref, bbox: obj.bbox }),
+          });
+          if (!res.ok) throw new Error((await res.json()).detail || "Delete failed");
+          updateDocControls(await res.json());
+          buildThumbnails();
+          await loadPage(state.currentPage);
+          toast("Image removed cleanly!", "success");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+
+      actions.appendChild(replaceLabel);
+      actions.appendChild(noBgBtn);
+      actions.appendChild(exportBtn);
+      actions.appendChild(delBtn);
+    } else {
+      const eraseBtn = document.createElement("button");
+      eraseBtn.className = "btn btn-primary btn-sm";
+      eraseBtn.textContent = "✨ Smart Erase";
+      eraseBtn.addEventListener("click", () => runSmartErase(obj.bbox, "inpaint"));
+
+      const qrBtn = document.createElement("button");
+      qrBtn.className = "btn btn-accent btn-sm";
+      qrBtn.textContent = "Replace w/ QR";
+      qrBtn.addEventListener("click", () => openRegionInQrStudio(obj.bbox));
+
+      const cropBtn = document.createElement("a");
+      cropBtn.className = "btn btn-ghost btn-sm";
+      cropBtn.textContent = "Save PNG";
+      const [x0, y0, x1, y1] = obj.bbox;
+      cropBtn.href = `/api/doc/${state.sid}/page/${state.currentPage}/region-export?x0=${x0}&y0=${y0}&x1=${x1}&y1=${y1}`;
+
+      const cutBtn = document.createElement("button");
+      cutBtn.className = "btn btn-danger btn-sm";
+      cutBtn.textContent = "Remove";
+      cutBtn.addEventListener("click", () => runSmartErase(obj.bbox, "transparent"));
+
+      actions.appendChild(eraseBtn);
+      actions.appendChild(qrBtn);
+      actions.appendChild(cropBtn);
+      actions.appendChild(cutBtn);
+    }
+
+    card.appendChild(top);
+    card.appendChild(actions);
+    container.appendChild(card);
+  }
+}
+
+function renderTextOverlay() {
+  textOverlay.innerHTML = "";
+  const showOutlines = $("showBoxesToggle").checked;
+  textOverlay.classList.toggle("show-outlines", showOutlines);
+
+  const scaleX = pageImage.clientWidth / state.pageWidthPt;
+  const scaleY = pageImage.clientHeight / state.pageHeightPt;
+
+  for (const sp of state.spans) {
+    const [x0, y0, x1, y1] = sp.bbox;
+    const box = document.createElement("div");
+    box.className = "span-box";
+    box.style.left = `${x0 * scaleX}px`;
+    box.style.top = `${y0 * scaleY}px`;
+    box.style.width = `${Math.max(8, (x1 - x0) * scaleX)}px`;
+    box.style.height = `${Math.max(8, (y1 - y0) * scaleY)}px`;
+    box.title = `${sp.text}\nFont: ${sp.clean_font} (${sp.size}pt)`;
+
+    box.addEventListener("click", (e) => {
+      if (state.tool !== "select") return;
+      e.stopPropagation();
+      selectSpanForEdit(sp, box);
+    });
+    textOverlay.appendChild(box);
+  }
+}
+
+function selectSpanForEdit(sp, boxEl) {
+  state.selectedSpan = sp;
+  state.addTextPoint = null;
+  document.querySelectorAll(".span-box.selected").forEach((el) => el.classList.remove("selected"));
+  if (boxEl) boxEl.classList.add("selected");
+
+  switchTab("edit");
+  $("editEmptyState").classList.add("hidden");
+  $("textEditForm").classList.remove("hidden");
+  $("origFontInfoBox").classList.remove("hidden");
+  $("removeModeField").classList.remove("hidden");
+  $("deleteTextBtn").classList.remove("hidden");
+
+  $("editModeBadge").textContent = "Editing Existing Text (Zero White-Box)";
+  $("applyTextEditBtn").textContent = "Apply Transparent Edit";
+
+  $("origFontName").textContent = sp.clean_font;
+  const embTag = $("origFontEmbedded");
+  embTag.textContent = sp.is_embedded ? "Embedded" : "Not Embedded";
+  embTag.className = sp.is_embedded ? "tag" : "tag warn";
+
+  const subTag = $("origFontSubset");
+  subTag.textContent = sp.is_subset ? "Subsetted" : "Full Font";
+  subTag.className = sp.is_subset ? "tag warn" : "tag";
+
+  $("origFontSuggestion").textContent = `Smart Match: ${sp.suggested_font_name}`;
+
+  $("editTextContent").value = sp.text;
+  $("editFontSize").value = sp.size;
+  $("editTextColor").value = sp.color;
+  $("editTextColorHex").value = sp.color;
+  $("editFontSelect").value = sp.suggested_font_id || "base14:helv";
+}
+
+function openAddTextForm(pdfX, pdfY) {
+  state.selectedSpan = null;
+  state.addTextPoint = { x: pdfX, y: pdfY };
+  document.querySelectorAll(".span-box.selected").forEach((el) => el.classList.remove("selected"));
+
+  switchTab("edit");
+  $("editEmptyState").classList.add("hidden");
+  $("textEditForm").classList.remove("hidden");
+  $("origFontInfoBox").classList.add("hidden");
+  $("removeModeField").classList.add("hidden");
+  $("deleteTextBtn").classList.add("hidden");
+
+  $("editModeBadge").textContent = `Add New Text at (${Math.round(pdfX)}, ${Math.round(pdfY)})`;
+  $("applyTextEditBtn").textContent = "Insert Transparent Text";
+  $("editTextContent").value = "";
+  $("editTextContent").focus();
+}
+
+function closeEditForm() {
+  state.selectedSpan = null;
+  state.addTextPoint = null;
+  document.querySelectorAll(".span-box.selected").forEach((el) => el.classList.remove("selected"));
+  $("textEditForm").classList.add("hidden");
+  $("editEmptyState").classList.remove("hidden");
+}
+
+async function applyTextEdit(deleteMode = false) {
+  if (!state.sid) return;
+
+  const fontId = $("editFontSelect").value;
+  const fontSize = parseFloat($("editFontSize").value) || 12;
+  const colorHex = $("editTextColorHex").value.trim() || "#000000";
+
+  try {
+    if (state.selectedSpan) {
+      const removeMode = document.querySelector('input[name="removeMode"]:checked').value;
+      const payload = {
+        page_index: state.currentPage,
+        bbox: state.selectedSpan.bbox,
+        origin: state.selectedSpan.origin,
+        new_text: deleteMode ? "" : $("editTextContent").value,
+        font_id: fontId,
+        font_size: fontSize,
+        color_hex: colorHex,
+        remove_mode: removeMode,
+        bg_fill_hex: $("solidBgHex").value.trim() || "#ffffff",
+      };
+      const res = await fetch(`/api/doc/${state.sid}/edit-text`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error((await res.json()).detail || "Edit failed");
+      updateDocControls(await res.json());
+      toast(
+        deleteMode ? "Text removed transparently (background intact)!" : "Text updated transparently!",
+        "success"
+      );
+    } else if (state.addTextPoint) {
+      const txt = $("editTextContent").value;
+      if (!txt.trim()) {
+        toast("Please enter some text to add.", "error");
+        return;
+      }
+      const res = await fetch(`/api/doc/${state.sid}/add-text`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          page_index: state.currentPage,
+          x: state.addTextPoint.x,
+          y: state.addTextPoint.y,
+          text: txt,
+          font_id: fontId,
+          font_size: fontSize,
+          color_hex: colorHex,
+        }),
+      });
+      if (!res.ok) throw new Error((await res.json()).detail || "Insert failed");
+      updateDocControls(await res.json());
+      toast("Transparent text added!", "success");
+    }
+
+    closeEditForm();
+    buildThumbnails();
+    await loadPage(state.currentPage);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fonts Inventory & Global Page Font Replacement
+// ---------------------------------------------------------------------------
+
+function renderFontsInventory() {
+  const container = $("fontsInventory");
+  $("fontsCountBadge").textContent = state.fontsInventory.length;
+  container.innerHTML = "";
+
+  if (!state.fontsInventory.length) {
+    container.innerHTML = '<div class="empty-hint">No editable text fonts detected on this page.</div>';
+    return;
+  }
+
+  for (const f of state.fontsInventory) {
+    const card = document.createElement("div");
+    card.className = "font-card";
+
+    const select = document.createElement("select");
+    for (const af of state.availableFonts) {
+      const opt = document.createElement("option");
+      opt.value = af.id;
+      opt.textContent = af.name;
+      if (af.id === f.suggested_font_id) opt.selected = true;
+      select.appendChild(opt);
+    }
+
+    const replaceBtn = document.createElement("button");
+    replaceBtn.className = "btn btn-primary";
+    replaceBtn.textContent = "Replace All";
+    replaceBtn.addEventListener("click", async () => {
+      try {
+        toast(`Replacing "${f.clean_name}" transparently...`, "info");
+        const res = await fetch(`/api/doc/${state.sid}/replace-font`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            page_index: state.currentPage,
+            target_clean_font: f.clean_name,
+            replacement_font_id: select.value,
+          }),
+        });
+        if (!res.ok) throw new Error((await res.json()).detail || "Replace failed");
+        const data = await res.json();
+        updateDocControls(data.info);
+        await loadPage(state.currentPage);
+        toast(`Replaced ${data.replaced} text spans cleanly!`, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    card.innerHTML = `
+      <div class="font-card-head">
+        <div class="font-card-name">${f.clean_name}</div>
+        <span class="pill">${f.count}×</span>
+      </div>
+      <div class="fm-tags">
+        <span class="tag ${f.is_embedded ? "" : "warn"}">${f.is_embedded ? "Embedded" : "Missing"}</span>
+        <span class="tag ${f.is_subset ? "warn" : ""}">${f.is_subset ? "Subset" : "Full"}</span>
+      </div>
+      <div class="font-card-sample">"${f.sample.replace(/</g, "&lt;")}"</div>
+    `;
+
+    const actions = document.createElement("div");
+    actions.className = "font-card-actions";
+    actions.appendChild(select);
+    actions.appendChild(replaceBtn);
+    card.appendChild(actions);
+    container.appendChild(card);
+  }
+}
+
+async function handleCustomFontUpload(file) {
+  if (!file || !state.sid) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/fonts/upload`, {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || "Font upload failed");
+    const fontInfo = await res.json();
+    await loadAvailableFonts();
+    $("editFontSelect").value = fontInfo.id;
+    renderFontsInventory();
+    toast(`Uploaded font: ${fontInfo.name}`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// QR Code Studio (Auto-Detect, Old Color Extraction & Replace)
+// ---------------------------------------------------------------------------
+
+async function updateQrPreview() {
+  const data = $("qrDataInput").value.trim() || "https://example.com";
+  const border = Math.max(0, parseInt($("qrBorder").value || "0", 10));
+  try {
+    const res = await fetch("/api/qr/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        data,
+        fg_color: $("qrFgHex").value.trim() || "#000000",
+        bg_color: $("qrBgHex").value.trim() || "#ffffff",
+        transparent_bg: $("qrTransparentBg").checked,
+        ec_level: $("qrEcLevel").value,
+        border,
+      }),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      $("qrPreviewImg").src = json.data_url;
+    }
+  } catch (_) {}
+}
+
+async function detectQRsOnPage() {
+  if (!state.sid) return;
+  toast("Scanning page for QR codes & sampling colors...", "info");
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/page/${state.currentPage}/qr-detect`);
+    const data = await res.json();
+    state.detectedQRs = data.qr_codes || [];
+    renderQrOverlay();
+    renderDetectedQrList();
+    if (state.detectedQRs.length) {
+      toast(`Found ${state.detectedQRs.length} QR code(s) with old colors extracted!`, "success");
+    } else {
+      toast("No existing QR codes detected on this page. You can still place a new one!", "info");
+    }
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function renderQrOverlay() {
+  qrOverlay.innerHTML = "";
+  const scaleX = pageImage.clientWidth / state.pageWidthPt;
+  const scaleY = pageImage.clientHeight / state.pageHeightPt;
+
+  for (const qr of state.detectedQRs) {
+    const [x0, y0, x1, y1] = qr.bbox;
+    const box = document.createElement("div");
+    box.className = `qr-box ${state.selectedQR && state.selectedQR.id === qr.id ? "selected" : ""}`;
+    box.style.left = `${x0 * scaleX}px`;
+    box.style.top = `${y0 * scaleY}px`;
+    box.style.width = `${(x1 - x0) * scaleX}px`;
+    box.style.height = `${(y1 - y0) * scaleY}px`;
+    box.innerHTML = `<span class="qr-box-label">QR #${qr.id + 1}</span>`;
+    box.addEventListener("click", (e) => {
+      e.stopPropagation();
+      selectDetectedQR(qr);
+    });
+    qrOverlay.appendChild(box);
+  }
+}
+
+function renderDetectedQrList() {
+  const list = $("detectedQrList");
+  list.innerHTML = "";
+  for (const qr of state.detectedQRs) {
+    const card = document.createElement("div");
+    card.className = `detected-qr-card ${state.selectedQR && state.selectedQR.id === qr.id ? "active" : ""}`;
+    card.innerHTML = `
+      <div class="dqr-data">QR #${qr.id + 1}: ${qr.data}</div>
+      <div class="dqr-colors">
+        <span><span class="swatch" style="background:${qr.fg_color}"></span>Old Color: ${qr.fg_color}</span>
+        <span><span class="swatch" style="background:${qr.bg_color}"></span>BG: ${qr.bg_color}</span>
+      </div>
+    `;
+    card.addEventListener("click", () => selectDetectedQR(qr));
+    list.appendChild(card);
+  }
+}
+
+function selectDetectedQR(qr) {
+  state.selectedQR = qr;
+  switchTab("qr");
+  $("qrModeBadge").textContent = `Replacing QR #${qr.id + 1} (Old Color Loaded!)`;
+  $("qrDataInput").value = qr.data.startsWith("(Unreadable") ? "" : qr.data;
+  $("qrFgColor").value = qr.fg_color;
+  $("qrFgHex").value = qr.fg_color;
+  $("qrBgColor").value = qr.bg_color;
+  $("qrBgHex").value = qr.bg_color;
+  $("qrTransparentBg").checked = false;
+  $("applyQrBtn").textContent = `Replace QR #${qr.id + 1} in Place`;
+  $("cancelQrReplaceBtn").classList.remove("hidden");
+  renderQrOverlay();
+  renderDetectedQrList();
+  updateQrPreview();
+}
+
+function cancelQrReplace() {
+  state.selectedQR = null;
+  $("qrModeBadge").textContent = "New QR Code";
+  $("applyQrBtn").textContent = "Place QR on Page";
+  $("cancelQrReplaceBtn").classList.add("hidden");
+  renderQrOverlay();
+  renderDetectedQrList();
+}
+
+async function applyQR(customBbox = null) {
+  if (!state.sid) return;
+  const data = $("qrDataInput").value.trim();
+  if (!data) {
+    toast("Please enter QR content (URL or text).", "error");
+    return;
+  }
+
+  let bbox = customBbox;
+  let replaceExisting = false;
+
+  if (state.selectedQR && !customBbox) {
+    bbox = state.selectedQR.bbox;
+    replaceExisting = true;
+  } else if (!bbox) {
+    const size = parseFloat($("qrSizePt").value) || 90;
+    bbox = [
+      (state.pageWidthPt - size) / 2,
+      (state.pageHeightPt - size) / 2,
+      (state.pageWidthPt + size) / 2,
+      (state.pageHeightPt + size) / 2,
+    ];
+  }
+
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/qr-apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        page_index: state.currentPage,
+        data,
+        bbox,
+        fg_color: $("qrFgHex").value.trim() || "#000000",
+        bg_color: $("qrBgHex").value.trim() || "#ffffff",
+        transparent_bg: $("qrTransparentBg").checked,
+        replace_existing: replaceExisting,
+        ec_level: $("qrEcLevel").value,
+        border: Math.max(0, parseInt($("qrBorder").value || "0", 10)),
+      }),
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || "QR apply failed");
+    updateDocControls(await res.json());
+    toast(replaceExisting ? "QR code replaced using matched color!" : "QR code placed on page!", "success");
+    cancelQrReplace();
+    state.detectedQRs = [];
+    buildThumbnails();
+    await loadPage(state.currentPage);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Image / Logo Overlay
+// ---------------------------------------------------------------------------
+
+async function handleImageUpload(file) {
+  if (!file || !state.sid) return;
+  const size = 140;
+  const x0 = (state.pageWidthPt - size) / 2;
+  const y0 = (state.pageHeightPt - size) / 2;
+  const fd = new FormData();
+  fd.append("file", file);
+
+  try {
+    const res = await fetch(
+      `/api/doc/${state.sid}/add-image?page_index=${state.currentPage}&x0=${x0}&y0=${y0}&x1=${x0 + size}&y1=${y0 + size}`,
+      { method: "POST", body: fd }
+    );
+    if (!res.ok) throw new Error((await res.json()).detail || "Image insert failed");
+    updateDocControls(await res.json());
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    toast("Logo/Image added with alpha transparency!", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Undo / Redo / Export
+// ---------------------------------------------------------------------------
+
+async function doUndo() {
+  if (!state.sid) return;
+  const res = await fetch(`/api/doc/${state.sid}/undo`, { method: "POST" });
+  const data = await res.json();
+  updateDocControls(data.info);
+  if (data.changed) {
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    toast("Undone", "info");
+  }
+}
+
+async function doRedo() {
+  if (!state.sid) return;
+  const res = await fetch(`/api/doc/${state.sid}/redo`, { method: "POST" });
+  const data = await res.json();
+  updateDocControls(data.info);
+  if (data.changed) {
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    toast("Redone", "info");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event Wiring
+// ---------------------------------------------------------------------------
+
+function init() {
+  $("pdfUpload").addEventListener("change", (e) => handlePdfUpload(e.target.files[0]));
+  $("pdfUploadHero").addEventListener("change", (e) => handlePdfUpload(e.target.files[0]));
+  $("imageUpload").addEventListener("change", (e) => handleImageUpload(e.target.files[0]));
+  $("customFontUpload").addEventListener("change", (e) => handleCustomFontUpload(e.target.files[0]));
+  $("customFontUploadTab").addEventListener("change", (e) => handleCustomFontUpload(e.target.files[0]));
+
+  document.querySelectorAll(".tool-btn[data-tool]").forEach((btn) => {
+    btn.addEventListener("click", () => setTool(btn.dataset.tool));
+  });
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  $("showBoxesToggle").addEventListener("change", renderTextOverlay);
+  $("showImageBoxesToggle").addEventListener("change", renderImageOverlay);
+
+  // Smart Object filter chips
+  document.querySelectorAll("#objectFilterChips .chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.objectFilter = chip.dataset.filter;
+      document.querySelectorAll("#objectFilterChips .chip").forEach((c) => {
+        c.classList.toggle("active", c === chip);
+      });
+      renderImageOverlay();
+      renderImagesInventory();
+    });
+  });
+
+  // Region tool drag-to-select handlers
+  pageWrapper.addEventListener("mousedown", (e) => {
+    if (!state.sid || state.tool !== "region") return;
+    e.preventDefault();
+    const rect = pageImage.getBoundingClientRect();
+    state.isDraggingRegion = true;
+    state.dragStartPx = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    drawBox.style.left = `${state.dragStartPx.x}px`;
+    drawBox.style.top = `${state.dragStartPx.y}px`;
+    drawBox.style.width = "0px";
+    drawBox.style.height = "0px";
+    drawBox.classList.remove("hidden");
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!state.isDraggingRegion || !state.dragStartPx) return;
+    const rect = pageImage.getBoundingClientRect();
+    const curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const curY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+    const x0 = Math.min(state.dragStartPx.x, curX);
+    const y0 = Math.min(state.dragStartPx.y, curY);
+    drawBox.style.left = `${x0}px`;
+    drawBox.style.top = `${y0}px`;
+    drawBox.style.width = `${Math.abs(curX - state.dragStartPx.x)}px`;
+    drawBox.style.height = `${Math.abs(curY - state.dragStartPx.y)}px`;
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!state.isDraggingRegion) return;
+    state.isDraggingRegion = false;
+    const rect = pageImage.getBoundingClientRect();
+    const bx = parseFloat(drawBox.style.left) || 0;
+    const by = parseFloat(drawBox.style.top) || 0;
+    const bw = parseFloat(drawBox.style.width) || 0;
+    const bh = parseFloat(drawBox.style.height) || 0;
+    if (bw < 10 || bh < 10) {
+      drawBox.classList.add("hidden");
+      return;
+    }
+    const sx = state.pageWidthPt / rect.width;
+    const sy = state.pageHeightPt / rect.height;
+    state.customRegion = [
+      +(bx * sx).toFixed(2),
+      +(by * sy).toFixed(2),
+      +((bx + bw) * sx).toFixed(2),
+      +((by + bh) * sy).toFixed(2),
+    ];
+    $("regionCoordsLabel").textContent = `Box: ${Math.round(bw * sx)} × ${Math.round(bh * sy)} pt`;
+    $("regionActionCard").classList.remove("hidden");
+    switchTab("images");
+  });
+
+  $("regionInpaintBtn").addEventListener("click", () => {
+    if (state.customRegion) runSmartErase(state.customRegion, "inpaint");
+  });
+  $("regionCutBtn").addEventListener("click", () => {
+    if (state.customRegion) runSmartErase(state.customRegion, "transparent");
+  });
+  $("regionQrBtn").addEventListener("click", () => {
+    if (state.customRegion) openRegionInQrStudio(state.customRegion);
+  });
+  $("regionExportBtn").addEventListener("click", () => {
+    if (!state.customRegion) return;
+    const [x0, y0, x1, y1] = state.customRegion;
+    window.location.href = `/api/doc/${state.sid}/page/${state.currentPage}/region-export?x0=${x0}&y0=${y0}&x1=${x1}&y1=${y1}`;
+  });
+  $("regionClearBtn").addEventListener("click", clearAllSelections);
+
+  pageWrapper.addEventListener("click", (e) => {
+    if (!state.sid || state.tool === "region") return;
+    const rect = pageImage.getBoundingClientRect();
+    const pdfX = (e.clientX - rect.left) * (state.pageWidthPt / rect.width);
+    const pdfY = (e.clientY - rect.top) * (state.pageHeightPt / rect.height);
+
+    if (state.tool === "add-text") {
+      openAddTextForm(pdfX, pdfY);
+    } else if (state.tool === "qr" && !state.selectedQR) {
+      const sz = parseFloat($("qrSizePt").value) || 90;
+      applyQR([pdfX - sz / 2, pdfY - sz / 2, pdfX + sz / 2, pdfY + sz / 2]);
+    } else {
+      clearAllSelections();
+    }
+  });
+
+  // Clicking empty viewport background around the page also cancels selection
+  $("viewport").addEventListener("click", (e) => {
+    if (e.target === $("viewport") || e.target === canvasStage) {
+      clearAllSelections();
+    }
+  });
+
+  $("applyTextEditBtn").addEventListener("click", () => applyTextEdit(false));
+  $("deleteTextBtn").addEventListener("click", () => applyTextEdit(true));
+  $("cancelEditBtn").addEventListener("click", closeEditForm);
+
+  document.querySelectorAll('input[name="removeMode"]').forEach((r) => {
+    r.addEventListener("change", () => {
+      $("solidBgWrap").classList.toggle("hidden", r.value !== "solid" || !r.checked);
+    });
+  });
+
+  $("zoomInBtn").addEventListener("click", async () => {
+    state.zoom = Math.min(3.0, +(state.zoom + 0.25).toFixed(2));
+    if (state.sid) await loadPage(state.currentPage);
+  });
+
+  $("zoomOutBtn").addEventListener("click", async () => {
+    state.zoom = Math.max(0.6, +(state.zoom - 0.25).toFixed(2));
+    if (state.sid) await loadPage(state.currentPage);
+  });
+
+  $("undoBtn").addEventListener("click", doUndo);
+  $("redoBtn").addEventListener("click", doRedo);
+  $("downloadBtn").addEventListener("click", () => {
+    if (state.sid) window.location.href = `/api/doc/${state.sid}/download`;
+  });
+
+  $("detectQrBtn").addEventListener("click", detectQRsOnPage);
+  $("applyQrBtn").addEventListener("click", () => applyQR());
+  $("cancelQrReplaceBtn").addEventListener("click", cancelQrReplace);
+  $("qrDataInput").addEventListener("input", updateQrPreview);
+  $("qrTransparentBg").addEventListener("change", updateQrPreview);
+  $("qrEcLevel").addEventListener("change", updateQrPreview);
+  $("qrBorder").addEventListener("input", updateQrPreview);
+
+  syncColorPair("editTextColor", "editTextColorHex");
+  syncColorPair("solidBgColor", "solidBgHex");
+  syncColorPair("qrFgColor", "qrFgHex");
+  syncColorPair("qrBgColor", "qrBgHex");
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      clearAllSelections();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      if (document.activeElement.tagName !== "TEXTAREA" && document.activeElement.tagName !== "INPUT") {
+        e.preventDefault();
+        doUndo();
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+      if (document.activeElement.tagName !== "TEXTAREA" && document.activeElement.tagName !== "INPUT") {
+        e.preventDefault();
+        doRedo();
+      }
+    }
+  });
+
+  // Drag & drop PDF anywhere
+  document.body.addEventListener("dragover", (e) => e.preventDefault());
+  document.body.addEventListener("drop", (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer.files[0];
+    if (f && f.name.toLowerCase().endsWith(".pdf")) handlePdfUpload(f);
+  });
+
+  updateQrPreview();
+}
+
+init();

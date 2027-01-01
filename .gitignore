@@ -1,0 +1,23 @@
+# Runtime & temporary files
+.runtime_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor files
+.vscode/
+.idea/
+
+# Optional local user PDFs (keep repo clean & private)
+*.pdf
+!Sample_Textbook.pdf

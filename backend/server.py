@@ -1,0 +1,471 @@
+"""
+PDF Studio Pro - FastAPI Web Server
+Serves the interactive HTML/Canvas editor and all PDF manipulation APIs.
+"""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+from typing import List, Optional
+
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from pdf_engine import PDFEngine
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = BASE_DIR / "frontend"
+TEMP_DIR = BASE_DIR / ".runtime_cache"
+
+app = FastAPI(title="PDF Studio Pro", version="1.0.0")
+engine = PDFEngine(temp_dir=TEMP_DIR)
+
+
+# ---------------------------------------------------------------------------
+# Request Models
+# ---------------------------------------------------------------------------
+
+class EditTextReq(BaseModel):
+    page_index: int
+    bbox: List[float]
+    origin: List[float]
+    new_text: str
+    font_id: str
+    font_size: float
+    color_hex: str = "#000000"
+    remove_mode: str = "transparent"  # "transparent" | "solid"
+    bg_fill_hex: Optional[str] = None
+
+
+class AddTextReq(BaseModel):
+    page_index: int
+    x: float
+    y: float
+    text: str
+    font_id: str = "base14:helv"
+    font_size: float = 14.0
+    color_hex: str = "#000000"
+
+
+class ReplaceFontReq(BaseModel):
+    page_index: int
+    target_clean_font: str
+    replacement_font_id: str
+
+
+class QRReq(BaseModel):
+    page_index: int
+    data: str
+    bbox: List[float]
+    fg_color: str = "#000000"
+    bg_color: str = "#ffffff"
+    transparent_bg: bool = True
+    replace_existing: bool = False
+    ec_level: str = "M"
+    border: int = 0
+
+
+class QRPreviewReq(BaseModel):
+    data: str
+    fg_color: str = "#000000"
+    bg_color: str = "#ffffff"
+    transparent_bg: bool = True
+    ec_level: str = "M"
+    border: int = 0
+
+
+class DeleteImageReq(BaseModel):
+    page_index: int
+    xref: int
+    bbox: Optional[List[float]] = None
+
+
+class SmartEraseReq(BaseModel):
+    page_index: int
+    bbox: List[float]
+    mode: str = "inpaint"  # "inpaint" | "transparent"
+
+
+class RegionColorsReq(BaseModel):
+    page_index: int
+    bbox: List[float]
+
+
+class RemoveBgReq(BaseModel):
+    page_index: int
+    xref: int
+    tolerance: int = 32
+
+
+# ---------------------------------------------------------------------------
+# Static Frontend
+# ---------------------------------------------------------------------------
+
+@app.get("/")
+def index():
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+# ---------------------------------------------------------------------------
+# PDF Session & Inspection APIs
+# ---------------------------------------------------------------------------
+
+@app.post("/api/upload")
+async def upload_pdf(file: UploadFile = File(...)):
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(400, "Please upload a valid .pdf file.")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Uploaded file is empty.")
+    try:
+        session = engine.create_session(file.filename, data)
+        return engine.get_document_info(session.session_id)
+    except Exception as exc:
+        raise HTTPException(400, f"Could not open PDF: {exc}")
+
+
+@app.get("/api/doc/{sid}/info")
+def doc_info(sid: str):
+    try:
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+
+
+@app.get("/api/doc/{sid}/page/{page_index}/render")
+def render_page(sid: str, page_index: int, zoom: float = Query(1.6, ge=0.4, le=4.0)):
+    try:
+        png_bytes, _, _ = engine.render_page_png(sid, page_index, zoom=zoom)
+        return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except IndexError:
+        raise HTTPException(400, "Page index out of range")
+
+
+@app.get("/api/doc/{sid}/page/{page_index}/spans")
+def page_spans(sid: str, page_index: int):
+    try:
+        return engine.get_page_spans_and_fonts(sid, page_index)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+
+
+@app.get("/api/doc/{sid}/fonts")
+def list_fonts(sid: str):
+    try:
+        session = engine.get_session(sid)
+        custom = list(session.custom_fonts.values())
+        return {"fonts": custom + engine.system_fonts}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+
+
+@app.post("/api/doc/{sid}/fonts/upload")
+async def upload_custom_font(sid: str, file: UploadFile = File(...)):
+    if not file.filename.lower().endswith((".ttf", ".otf")):
+        raise HTTPException(400, "Only .ttf and .otf font files are supported.")
+    data = await file.read()
+    try:
+        return engine.register_custom_font(sid, file.filename, data)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+
+
+# ---------------------------------------------------------------------------
+# Editing APIs (Transparent Content-Stream!)
+# ---------------------------------------------------------------------------
+
+@app.post("/api/doc/{sid}/edit-text")
+def edit_text(sid: str, req: EditTextReq):
+    try:
+        return engine.edit_text_transparent(
+            sid=sid,
+            page_index=req.page_index,
+            bbox=req.bbox,
+            origin=req.origin,
+            new_text=req.new_text,
+            font_id=req.font_id,
+            font_size=req.font_size,
+            color_hex=req.color_hex,
+            remove_mode=req.remove_mode,
+            bg_fill_hex=req.bg_fill_hex,
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Text edit failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/add-text")
+def add_text(sid: str, req: AddTextReq):
+    try:
+        return engine.add_text(
+            sid=sid,
+            page_index=req.page_index,
+            x=req.x,
+            y=req.y,
+            text=req.text,
+            font_id=req.font_id,
+            font_size=req.font_size,
+            color_hex=req.color_hex,
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Add text failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/replace-font")
+def replace_font(sid: str, req: ReplaceFontReq):
+    try:
+        return engine.replace_font_on_page(
+            sid=sid,
+            page_index=req.page_index,
+            target_clean_font=req.target_clean_font,
+            replacement_font_id=req.replacement_font_id,
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Font replacement failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# QR Code Detection, Recoloring & Placement APIs
+# ---------------------------------------------------------------------------
+
+@app.get("/api/doc/{sid}/page/{page_index}/qr-detect")
+def qr_detect(sid: str, page_index: int):
+    try:
+        return {"qr_codes": engine.detect_qr_codes(sid, page_index)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"QR detection failed: {exc}")
+
+
+@app.post("/api/qr/preview")
+def qr_preview(req: QRPreviewReq):
+    if not req.data.strip():
+        raise HTTPException(400, "QR data cannot be empty.")
+    png = engine.generate_qr_png(
+        data=req.data,
+        fg_color=req.fg_color,
+        bg_color=req.bg_color,
+        transparent_bg=req.transparent_bg,
+        ec_level=req.ec_level,
+        border=req.border,
+        size_px=280,
+    )
+    return {"data_url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")}
+
+
+@app.post("/api/doc/{sid}/qr-apply")
+def qr_apply(sid: str, req: QRReq):
+    try:
+        return engine.place_or_replace_qr(
+            sid=sid,
+            page_index=req.page_index,
+            data=req.data,
+            bbox=req.bbox,
+            fg_color=req.fg_color,
+            bg_color=req.bg_color,
+            transparent_bg=req.transparent_bg,
+            replace_existing=req.replace_existing,
+            ec_level=req.ec_level,
+            border=req.border,
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"QR apply failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Full Image Inspector & Editor APIs
+# ---------------------------------------------------------------------------
+
+@app.get("/api/doc/{sid}/page/{page_index}/images")
+def list_page_images(sid: str, page_index: int):
+    try:
+        return {"images": engine.get_page_images(sid, page_index)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Image scan failed: {exc}")
+
+
+@app.get("/api/doc/{sid}/image/{xref}/download")
+def download_image(sid: str, xref: int):
+    try:
+        raw, ext = engine.extract_image_bytes(sid, xref)
+        media = f"image/{'jpeg' if ext in ('jpg', 'jpeg') else ext}"
+        return Response(
+            content=raw,
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="pdf_image_{xref}.{ext}"'},
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Could not extract image: {exc}")
+
+
+@app.post("/api/doc/{sid}/replace-image")
+async def replace_image(
+    sid: str,
+    page_index: int = Query(...),
+    xref: int = Query(...),
+    file: UploadFile = File(...),
+):
+    data = await file.read()
+    try:
+        return engine.replace_page_image(sid, page_index, xref, data)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Image replace failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/delete-image")
+def delete_image(sid: str, req: DeleteImageReq):
+    try:
+        return engine.delete_page_image(sid, req.page_index, req.xref, req.bbox)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Image delete failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Smart Object Decomposition, Inpainting & Region APIs
+# ---------------------------------------------------------------------------
+
+@app.get("/api/doc/{sid}/page/{page_index}/objects")
+def list_page_objects(sid: str, page_index: int):
+    try:
+        return engine.get_page_objects(sid, page_index)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Object scan failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/remove-white-bg")
+def remove_white_bg(sid: str, req: RemoveBgReq):
+    try:
+        return engine.remove_white_background_from_image(sid, req.page_index, req.xref, req.tolerance)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Remove background failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/smart-erase")
+def smart_erase(sid: str, req: SmartEraseReq):
+    try:
+        return engine.smart_erase_region(sid, req.page_index, req.bbox, req.mode)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Smart erase failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/region-colors")
+def region_colors(sid: str, req: RegionColorsReq):
+    try:
+        return engine.sample_region_colors(sid, req.page_index, req.bbox)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Color sample failed: {exc}")
+
+
+@app.get("/api/doc/{sid}/page/{page_index}/region-export")
+def region_export(
+    sid: str,
+    page_index: int,
+    x0: float = Query(...),
+    y0: float = Query(...),
+    x1: float = Query(...),
+    y1: float = Query(...),
+):
+    try:
+        png = engine.export_region_png(sid, page_index, [x0, y0, x1, y1], zoom=3.0)
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Content-Disposition": 'attachment; filename="pdf_region_crop.png"'},
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Region export failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Image Overlay, Undo/Redo & Download APIs
+# ---------------------------------------------------------------------------
+
+@app.post("/api/doc/{sid}/add-image")
+async def add_image(
+    sid: str,
+    page_index: int = Query(...),
+    x0: float = Query(...),
+    y0: float = Query(...),
+    x1: float = Query(...),
+    y1: float = Query(...),
+    file: UploadFile = File(...),
+):
+    data = await file.read()
+    try:
+        return engine.add_image(sid, page_index, [x0, y0, x1, y1], data)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Image insert failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/undo")
+def undo(sid: str):
+    try:
+        session = engine.get_session(sid)
+        changed = session.undo()
+        return {"changed": changed, "info": engine.get_document_info(sid)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+
+
+@app.post("/api/doc/{sid}/redo")
+def redo(sid: str):
+    try:
+        session = engine.get_session(sid)
+        changed = session.redo()
+        return {"changed": changed, "info": engine.get_document_info(sid)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+
+
+@app.get("/api/doc/{sid}/download")
+def download(sid: str):
+    try:
+        session = engine.get_session(sid)
+        out_name = session.filename
+        if out_name.lower().endswith(".pdf"):
+            out_name = out_name[:-4] + "_edited.pdf"
+        else:
+            out_name = out_name + "_edited.pdf"
+        return Response(
+            content=session.doc_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
