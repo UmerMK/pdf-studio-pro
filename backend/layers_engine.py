@@ -322,6 +322,12 @@ class LayersEngine:
             chars_removed = 0
             body_spans_preserved = 0
 
+            # Check if this zone contains a scattered circular stamp (>= 4 rotated tiny chars)
+            in_scattered_zone = any(
+                not (fitz.Rect(*st["bbox"]) & rect).is_empty
+                for st in self.detect_scattered_circular_stamps(pdf_bytes, page_index)
+            )
+
             if remove_scattered_text:
                 for b in tdict.get("blocks", []):
                     if b.get("type") != 0:
@@ -341,16 +347,31 @@ class LayersEngine:
                             is_promo = any(pw in low for pw in promo_words)
                             matches_stamp_color = _color_close_to_stamp(int(sp.get("color", 0)))
                             is_foreign_font = bool(body_font and sp.get("font", "") != body_font)
+                            is_long_paragraph = (len(txt) > 28) and not is_rotated and not is_promo
 
                             if not preserve_body_text:
                                 should_remove = True
+                            elif is_long_paragraph:
+                                # NEVER delete a long horizontal body paragraph just because color matches!
+                                should_remove = False
                             else:
-                                should_remove = (
-                                    is_rotated
-                                    or is_tiny_scattered
-                                    or is_promo
-                                    or (matches_stamp_color and (len(txt) <= 18 or is_foreign_font))
-                                )
+                                # Composite evidence scoring — matching color ALONE is NOT enough!
+                                score = 0
+                                if is_promo:
+                                    score += 4
+                                if is_tiny_scattered:
+                                    score += 3
+                                elif is_rotated:
+                                    score += 2
+                                if in_scattered_zone and len(txt) <= 2:
+                                    score += 1
+                                if is_foreign_font:
+                                    score += 1
+                                if matches_stamp_color:
+                                    score += 1
+                                if len(txt) <= 18:
+                                    score += 1
+                                should_remove = score >= 3
 
                             if should_remove:
                                 text_rects_to_remove.append(
@@ -484,5 +505,81 @@ class LayersEngine:
                     "bbox": [round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)],
                 })
             return results
+        finally:
+            doc.close()
+
+    def find_and_remove_similar_watermarks(
+        self,
+        pdf_bytes: bytes,
+        sample_text: str = "",
+        sample_font: str = "",
+        sample_size: float = 0.0,
+        sample_color_hex: str = "",
+        rotated_only: bool = False,
+        remove: bool = False,
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        """
+        Cross-page & multi-spot watermark similarity matcher!
+        Given one watermark sample selected by the user, finds EVERY matching copy
+        across ALL pages & corners of the PDF (never deletes long body paragraphs
+        or touches background colors/logos!).
+        """
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            needle = sample_text.strip().lower()
+            matches: List[Dict[str, Any]] = []
+            pages_hit = set()
+
+            for p_idx, page in enumerate(doc):
+                tdict = page.get_text("dict")
+                to_redact: List[fitz.Rect] = []
+                for b in tdict.get("blocks", []):
+                    if b.get("type") != 0:
+                        continue
+                    for l in b.get("lines", []):
+                        d = l.get("dir", (1.0, 0.0))
+                        is_rot = abs(float(d[1])) > 0.08
+                        if rotated_only and not is_rot:
+                            continue
+                        for sp in l.get("spans", []):
+                            txt = (sp.get("text") or "").strip()
+                            if not txt or (len(txt) > 35 and not is_rot):
+                                continue
+                            low = txt.lower()
+                            sp_hex = _int_to_hex(int(sp.get("color", 0))).lower()
+                            sp_size = float(sp.get("size", 12.0))
+                            sp_font = sp.get("font", "")
+
+                            text_match = bool(needle and low == needle)
+                            style_match = (
+                                (not sample_font or sp_font == sample_font)
+                                and (sample_size <= 0 or abs(sp_size - sample_size) <= 1.0)
+                                and (not sample_color_hex or sp_hex == sample_color_hex.lower())
+                                and (is_rot if rotated_only else True)
+                            )
+
+                            if text_match or (not needle and style_match):
+                                bb = [round(float(v), 2) for v in sp.get("bbox", [0, 0, 0, 0])]
+                                matches.append({"page": p_idx, "text": txt, "bbox": bb})
+                                pages_hit.add(p_idx)
+                                if remove:
+                                    to_redact.append(fitz.Rect(bb[0] - 0.3, bb[1] - 0.3, bb[2] + 0.3, bb[3] + 0.3))
+
+                if remove and to_redact:
+                    for tr in to_redact:
+                        page.add_redact_annot(tr, fill=None)
+                    page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_NONE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                        text=fitz.PDF_REDACT_TEXT_REMOVE,
+                    )
+
+            out_bytes = doc.tobytes(garbage=3, deflate=True) if (remove and matches) else pdf_bytes
+            return out_bytes, {
+                "match_count": len(matches),
+                "page_count": len(pages_hit),
+                "removed": len(matches) if remove else 0,
+                "matches": matches[:50],
+            }
         finally:
             doc.close()

@@ -1153,6 +1153,41 @@ async function loadLayersPanel() {
       controls.appendChild(delBtn);
 
       card.appendChild(controls);
+
+      if (l.kind === "text") {
+        const simBtn = document.createElement("button");
+        simBtn.className = "btn btn-ghost btn-sm full";
+        simBtn.textContent = "Find & Remove Similar (All Pages)";
+        simBtn.title = "Finds every identical watermark copy across all pages & corners and removes them safely (ignores long paragraphs & preserves BG color!)";
+        simBtn.addEventListener("click", async () => {
+          try {
+            const res = await fetch(`/api/doc/${state.sid}/layers/remove-similar-watermarks`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sample_text: l.text.trim(),
+                sample_font: l.font,
+                sample_size: l.size,
+                sample_color_hex: l.color,
+                remove: true,
+              }),
+            });
+            if (!res.ok) throw new Error((await res.json()).detail || "Failed");
+            const data = await res.json();
+            updateDocControls(data.info);
+            buildThumbnails();
+            await loadPage(state.currentPage);
+            toast(
+              `Removed ${data.stats.removed} matching copy(ies) across ${data.stats.page_count} page(s)!`,
+              "success"
+            );
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+        card.appendChild(simBtn);
+      }
+
       list.appendChild(card);
     }
   } catch (_) {}

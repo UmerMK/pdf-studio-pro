@@ -172,10 +172,54 @@ def test_surgical_remove_preserves_real_body_text_inside_stamp_box():
     print(f"[PASS] test_surgical_remove_preserves_real_body_text_inside_stamp_box (preserved {stats['body_spans_preserved']} real span(s), removed {stats['chars_removed']} stamp char(s)!)")
 
 
+def test_yellow_on_yellow_and_multi_spot_removal():
+    le = LayersEngine()
+    doc = fitz.open()
+    yellow = (0.95, 0.78, 0.1)
+    for i in range(2):
+        p = doc.new_page(width=595, height=842)
+        # Long legitimate YELLOW paragraph — must NOT be deleted just because color is yellow!
+        p.insert_text(
+            fitz.Point(72, 200),
+            "This is a long legitimate yellow textbook paragraph explaining solar energy and light.",
+            fontsize=11, fontname="helv", color=yellow,
+        )
+        # Repeated watermark in 2 corners per page (4 total across 2 pages!)
+        p.insert_text(fitz.Point(40, 30), "TRIAL STAMP", fontsize=10, fontname="helv", color=yellow)
+        p.insert_text(fitz.Point(480, 820), "TRIAL STAMP", fontsize=10, fontname="helv", color=yellow)
+
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    # 1. Deep remove on page 0 covering the paragraph + top stamp: paragraph MUST survive!
+    cleaned, _ = le.remove_object_preserving_images_and_bg(
+        pdf_bytes, 0, [30, 15, 520, 220], remove_scattered_text=True, remove_vector_shapes=False, preserve_body_text=True
+    )
+    d1 = fitz.open(stream=cleaned, filetype="pdf")
+    p0_txt = d1[0].get_text()
+    d1.close()
+    assert "long legitimate yellow textbook paragraph" in p0_txt
+    assert "TRIAL STAMP" not in p0_txt.split("\n")[0]
+
+    # 2. Multi-spot / cross-page similarity matcher finds & removes ALL 4 copies!
+    out_all, stats = le.find_and_remove_similar_watermarks(
+        pdf_bytes, sample_text="TRIAL STAMP", remove=True
+    )
+    assert stats["match_count"] == 4 and stats["page_count"] == 2 and stats["removed"] == 4
+    d2 = fitz.open(stream=out_all, filetype="pdf")
+    for p in d2:
+        t = p.get_text()
+        assert "TRIAL STAMP" not in t
+        assert "long legitimate yellow textbook paragraph" in t
+    d2.close()
+    print("[PASS] test_yellow_on_yellow_and_multi_spot_removal")
+
+
 if __name__ == "__main__":
     test_layers_detects_overlap_above_logo()
     test_move_image_preserves_alpha()
     test_move_text_keeps_logo_intact()
     test_deep_remove_circular_scattered_stamp_keeps_same_color_logo()
     test_surgical_remove_preserves_real_body_text_inside_stamp_box()
-    print("\nALL 5 LAYERS & SURGICAL STAMP TESTS PASSED!")
+    test_yellow_on_yellow_and_multi_spot_removal()
+    print("\nALL 6 LAYERS & SMART WATERMARK TESTS PASSED!")

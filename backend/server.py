@@ -150,6 +150,15 @@ class DeepRemoveStampReq(BaseModel):
     remove_vector_shapes: bool = True
 
 
+class SimilarWatermarksReq(BaseModel):
+    sample_text: str = ""
+    sample_font: str = ""
+    sample_size: float = 0.0
+    sample_color_hex: str = ""
+    rotated_only: bool = False
+    remove: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Static Frontend
 # ---------------------------------------------------------------------------
@@ -625,6 +634,28 @@ def deep_remove_stamp(sid: str, req: DeepRemoveStampReq):
         raise HTTPException(404, "Session not found")
     except Exception as exc:
         raise HTTPException(500, f"Deep stamp remove failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/layers/remove-similar-watermarks")
+def remove_similar_watermarks(sid: str, req: SimilarWatermarksReq):
+    try:
+        session = engine.get_session(sid)
+        new_bytes, stats = layers_engine.find_and_remove_similar_watermarks(
+            session.doc_bytes,
+            sample_text=req.sample_text,
+            sample_font=req.sample_font,
+            sample_size=req.sample_size,
+            sample_color_hex=req.sample_color_hex,
+            rotated_only=req.rotated_only,
+            remove=req.remove,
+        )
+        if req.remove and stats["removed"] > 0:
+            session.push_state(new_bytes)
+        return {"stats": stats, "info": engine.get_document_info(sid)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Similar watermark match failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
