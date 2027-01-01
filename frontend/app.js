@@ -45,6 +45,7 @@ const drawBox = $("drawBox");
 const pagesList = $("pagesList");
 const pageCountPill = $("pageCountPill");
 const docNameBadge = $("docNameBadge");
+const compareBtn = $("compareBtn");
 const downloadBtn = $("downloadBtn");
 const undoBtn = $("undoBtn");
 const redoBtn = $("redoBtn");
@@ -108,6 +109,7 @@ function updateDocControls(info) {
   state.docInfo = info;
   docNameBadge.textContent = info.filename;
   pageCountPill.textContent = info.page_count;
+  compareBtn.disabled = false;
   downloadBtn.disabled = false;
   undoBtn.disabled = !info.can_undo;
   redoBtn.disabled = !info.can_redo;
@@ -1057,6 +1059,54 @@ async function removeWatermarkItem(wm, scope = "all") {
 }
 
 // ---------------------------------------------------------------------------
+// Before/After Compare & Transparency Preservation Validation
+// ---------------------------------------------------------------------------
+
+async function openCompareModal() {
+  if (!state.sid) return;
+  toast("Rendering Original vs. Edited & validating transparency...", "info");
+  try {
+    const res = await fetch(`/api/doc/${state.sid}/page/${state.currentPage}/compare?zoom=1.1`);
+    if (!res.ok) throw new Error((await res.json()).detail || "Compare failed");
+    const data = await res.json();
+
+    $("compareOrigImg").src = data.original_url;
+    $("compareEditImg").src = data.edited_url;
+    $("compareDiffImg").src = data.diff_url;
+    $("compareChangedPct").textContent = `${data.changed_percent}% changed`;
+
+    const v = data.validation;
+    const statusBox = $("compareWarningsBox");
+    if (v.passed) {
+      statusBox.className = "compare-status ok";
+      statusBox.textContent = "PASSED: Transparency masks (SMask), layers, blend modes, and original page dimensions are preserved.";
+    } else {
+      statusBox.className = "compare-status warn";
+      statusBox.textContent = "WARNINGS: " + v.warnings.join(" | ");
+    }
+
+    const o = v.original;
+    const e = v.edited;
+    const grid = $("transparencyDiagnosticsGrid");
+    grid.innerHTML = `
+      <div class="diag-item"><strong>Alpha / SMask Images</strong>${o.smask_image_count} → ${e.smask_image_count}</div>
+      <div class="diag-item"><strong>Transparency Groups</strong>${o.transparency_group_count} → ${e.transparency_group_count}</div>
+      <div class="diag-item"><strong>ExtGState Objects</strong>${o.extgstate_count} → ${e.extgstate_count}</div>
+      <div class="diag-item"><strong>OCG Layers</strong>${o.ocg_layer_count} → ${e.ocg_layer_count}</div>
+      <div class="diag-item"><strong>Fill Opacity (min)</strong>${o.min_fill_opacity} → ${e.min_fill_opacity}</div>
+      <div class="diag-item"><strong>Stroke Opacity (min)</strong>${o.min_stroke_opacity} → ${e.min_stroke_opacity}</div>
+      <div class="diag-item"><strong>Blend Modes</strong>${(e.blend_modes || []).join(", ") || "Normal"}</div>
+      <div class="diag-item"><strong>Page Size</strong>${e.page_dims[0]?.width} × ${e.page_dims[0]?.height} pt</div>
+    `;
+    grid.classList.toggle("hidden", $("transparencyModeSelect").value !== "diagnostics");
+
+    $("compareModal").classList.remove("hidden");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Image / Logo Overlay
 // ---------------------------------------------------------------------------
 
@@ -1260,6 +1310,16 @@ function init() {
   $("redoBtn").addEventListener("click", doRedo);
   $("downloadBtn").addEventListener("click", () => {
     if (state.sid) window.location.href = `/api/doc/${state.sid}/download`;
+  });
+  compareBtn.addEventListener("click", openCompareModal);
+  $("closeCompareBtn").addEventListener("click", () => $("compareModal").classList.add("hidden"));
+  $("closeCompareBtn2").addEventListener("click", () => $("compareModal").classList.add("hidden"));
+  $("confirmExportBtn").addEventListener("click", () => {
+    if (state.sid) window.location.href = `/api/doc/${state.sid}/download`;
+    $("compareModal").classList.add("hidden");
+  });
+  $("transparencyModeSelect").addEventListener("change", (e) => {
+    $("transparencyDiagnosticsGrid").classList.toggle("hidden", e.target.value !== "diagnostics");
   });
 
   $("detectQrBtn").addEventListener("click", detectQRsOnPage);

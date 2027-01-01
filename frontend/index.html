@@ -64,6 +64,7 @@
 
       <div class="toolbar-right">
         <span class="badge-live" id="docNameBadge">No file open</span>
+        <button class="btn btn-ghost" id="compareBtn" disabled title="Before/After Compare & Transparency Diagnostics">Compare</button>
         <button class="btn btn-accent" id="downloadBtn" disabled>Export PDF</button>
       </div>
     </header>
@@ -388,6 +389,50 @@
           </div>
         </section>
       </aside>
+    </div>
+  </div>
+
+  <!-- Before/After Compare & Transparency Diagnostics Modal -->
+  <div class="modal-backdrop hidden" id="compareModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3>Before / After Comparison &amp; Transparency Check</h3>
+          <div class="muted" id="compareSummaryText">Re-opens original &amp; edited PDF at identical resolution.</div>
+        </div>
+        <div class="modal-header-actions">
+          <select id="transparencyModeSelect" class="mode-select">
+            <option value="preserve" selected>Preserve original transparency</option>
+            <option value="warn">Warn about transparency changes</option>
+            <option value="diagnostics">Show detailed diagnostics</option>
+          </select>
+          <button class="icon-btn" id="closeCompareBtn" title="Close">✕</button>
+        </div>
+      </div>
+
+      <div id="compareWarningsBox" class="compare-status"></div>
+
+      <div class="compare-grid">
+        <div class="compare-pane">
+          <div class="cp-label">Original</div>
+          <img id="compareOrigImg" alt="Original" />
+        </div>
+        <div class="compare-pane">
+          <div class="cp-label">Edited</div>
+          <img id="compareEditImg" alt="Edited" />
+        </div>
+        <div class="compare-pane">
+          <div class="cp-label">Pixel Diff (<span id="compareChangedPct">0%</span>)</div>
+          <img id="compareDiffImg" alt="Diff" />
+        </div>
+      </div>
+
+      <div id="transparencyDiagnosticsGrid" class="diag-grid hidden"></div>
+
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="closeCompareBtn2">Close</button>
+        <button class="btn btn-accent" id="confirmExportBtn">Validated Export PDF</button>
+      </div>
     </div>
   </div>
 

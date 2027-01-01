@@ -15,15 +15,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from pdf_engine import PDFEngine
+from transparency_engine import TransparencyEngine
 from watermark_inspector import WatermarkInspector
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 TEMP_DIR = BASE_DIR / ".runtime_cache"
 
-app = FastAPI(title="PDF Studio Pro", version="2.0.0")
+app = FastAPI(title="PDF Studio Pro", version="2.1.0")
 engine = PDFEngine(temp_dir=TEMP_DIR)
 wm_inspector = WatermarkInspector()
+transparency_engine = TransparencyEngine()
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +504,34 @@ def watermarks_remove_verified(sid: str, req: RemoveVerifiedBrandingReq):
         raise HTTPException(404, "Session not found")
     except Exception as exc:
         raise HTTPException(500, f"Verified branding removal failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Transparency Preservation Diagnostics, Side-by-Side Compare & Validation
+# ---------------------------------------------------------------------------
+
+@app.get("/api/doc/{sid}/transparency/diagnostics")
+def transparency_diagnostics(sid: str):
+    try:
+        session = engine.get_session(sid)
+        original_bytes = session.history[0] if session.history else session.doc_bytes
+        return transparency_engine.validate_preservation(original_bytes, session.doc_bytes)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Transparency diagnostics failed: {exc}")
+
+
+@app.get("/api/doc/{sid}/page/{page_index}/compare")
+def transparency_compare(sid: str, page_index: int, zoom: float = Query(1.1, ge=0.5, le=2.5)):
+    try:
+        session = engine.get_session(sid)
+        original_bytes = session.history[0] if session.history else session.doc_bytes
+        return transparency_engine.compare_page(original_bytes, session.doc_bytes, page_index, zoom=zoom)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Comparison failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
