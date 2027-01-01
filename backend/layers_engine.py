@@ -250,56 +250,163 @@ class LayersEngine:
         bbox: List[float],
         remove_scattered_text: bool = True,
         remove_vector_shapes: bool = True,
+        preserve_body_text: bool = True,
     ) -> Tuple[bytes, Dict[str, Any]]:
         """
-        TRUE PDF object-level stamp/watermark removal — ZERO rasterization!
-        Designed specifically for stamps like PDF-XChange's circular DEMO stamps
-        where individual characters are scattered around a vector ring ON TOP of
-        an important background logo or solid background color.
-
-        NEVER touches embedded raster images (even if colors match 100%!)
-        and uses fill=None so background colors remain completely intact.
+        SURGICAL PDF object-level stamp/watermark removal — ZERO rasterization!
+        Designed specifically so when a circular/overlay watermark sits on TOP of
+        BOTH an important background logo AND real textbook text:
+          - Keeps EVERY embedded raster image untouched (PDF_REDACT_IMAGE_NONE)
+          - Keeps background colors untouched (fill=None)
+          - Keeps normal horizontal body text untouched (only targets watermark-like spans:
+            rotated/curved glyphs, tiny scattered 1-3 char spans, known promo phrases,
+            or spans matching the dominant stamp vector color / foreign font!)
+          - Safely deletes ONLY the stamp's own vector paths (not large background fills!)
         """
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         try:
             page = doc[page_index]
             x0, y0, x1, y1 = [float(v) for v in bbox]
             rect = fitz.Rect(x0 - 1.5, y0 - 1.5, x1 + 1.5, y1 + 1.5) & page.rect
+            rect_area = max(rect.width * rect.height, 1.0)
 
-            # Count scattered characters & vectors inside the target rect before removal
-            text_hits = 0
+            # 1. Inspect dominant body font across the page
+            font_counts: Dict[str, int] = {}
             tdict = page.get_text("dict")
             for b in tdict.get("blocks", []):
                 if b.get("type") != 0:
                     continue
                 for l in b.get("lines", []):
                     for sp in l.get("spans", []):
-                        sb = fitz.Rect(*sp.get("bbox", [0, 0, 0, 0]))
-                        if not (sb & rect).is_empty:
-                            text_hits += len((sp.get("text") or "").strip())
+                        txt = (sp.get("text") or "").strip()
+                        if len(txt) >= 3:
+                            fn = sp.get("font", "")
+                            font_counts[fn] = font_counts.get(fn, 0) + len(txt)
+            body_font = max(font_counts, key=font_counts.get) if font_counts else ""
 
-            # Apply STRICT object-level redaction:
-            #   fill=None                          -> NEVER paints a white box / keeps background color!
-            #   PDF_REDACT_IMAGE_NONE              -> NEVER touches any underlying logo/image!
-            #   PDF_REDACT_TEXT_REMOVE (optional)  -> Clears ALL scattered/curved glyphs in one shot!
-            #   PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED (optional) -> Clears vector ring/paths only!
-            page.add_redact_annot(rect, fill=None)
-            page.apply_redactions(
-                images=fitz.PDF_REDACT_IMAGE_NONE,
-                graphics=(
-                    fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
-                    if remove_vector_shapes
-                    else fitz.PDF_REDACT_LINE_ART_NONE
-                ),
-                text=(
-                    fitz.PDF_REDACT_TEXT_REMOVE
-                    if remove_scattered_text
-                    else fitz.PDF_REDACT_TEXT_NONE
-                ),
+            # 2. Detect vector paths INSIDE the stamp box (ignore large background rectangles!)
+            stamp_colors: List[Tuple[float, float, float]] = []
+            for d in page.get_drawings():
+                dr = d.get("rect")
+                if not dr:
+                    continue
+                dr = fitz.Rect(dr)
+                if (dr & rect).is_empty:
+                    continue
+                # Skip huge background fills covering > 1.8x the stamp box
+                if (dr.width * dr.height) > rect_area * 1.8:
+                    continue
+                for c in (d.get("color"), d.get("fill")):
+                    if c and len(c) == 3:
+                        stamp_colors.append(tuple(float(v) for v in c))
+
+            def _color_close_to_stamp(color_int: int) -> bool:
+                if not stamp_colors:
+                    return False
+                r = ((color_int >> 16) & 255) / 255.0
+                g = ((color_int >> 8) & 255) / 255.0
+                b = (color_int & 255) / 255.0
+                for sr, sg, sb in stamp_colors:
+                    if abs(r - sr) < 0.14 and abs(g - sg) < 0.14 and abs(b - sb) < 0.14:
+                        return True
+                return False
+
+            # 3. Surgical span-level text selection (ONLY watermark/overlay spans, NOT original body text!)
+            promo_words = (
+                "pdf-xchange", "pdfxchange", "tracker-software", "demo",
+                "trial", "evaluation", "unregistered", "click to buy",
+                "draft", "sample", "confidential", "watermark",
             )
+            text_rects_to_remove: List[fitz.Rect] = []
+            preserved_spans_snapshot: List[Dict[str, Any]] = []
+            chars_removed = 0
+            body_spans_preserved = 0
+
+            if remove_scattered_text:
+                for b in tdict.get("blocks", []):
+                    if b.get("type") != 0:
+                        continue
+                    for l in b.get("lines", []):
+                        dir_vec = l.get("dir", (1.0, 0.0))
+                        is_rotated = abs(float(dir_vec[1])) > 0.08
+                        for sp in l.get("spans", []):
+                            sb = fitz.Rect(*sp.get("bbox", [0, 0, 0, 0]))
+                            if (sb & rect).is_empty:
+                                continue
+                            txt = (sp.get("text") or "").strip()
+                            if not txt:
+                                continue
+                            low = txt.lower()
+                            is_tiny_scattered = len(txt) <= 3 and is_rotated
+                            is_promo = any(pw in low for pw in promo_words)
+                            matches_stamp_color = _color_close_to_stamp(int(sp.get("color", 0)))
+                            is_foreign_font = bool(body_font and sp.get("font", "") != body_font)
+
+                            if not preserve_body_text:
+                                should_remove = True
+                            else:
+                                should_remove = (
+                                    is_rotated
+                                    or is_tiny_scattered
+                                    or is_promo
+                                    or (matches_stamp_color and (len(txt) <= 18 or is_foreign_font))
+                                )
+
+                            if should_remove:
+                                text_rects_to_remove.append(
+                                    fitz.Rect(sb.x0 - 0.3, sb.y0 - 0.3, sb.x1 + 0.3, sb.y1 + 0.3)
+                                )
+                                chars_removed += len(txt)
+                            else:
+                                body_spans_preserved += 1
+                                preserved_spans_snapshot.append(sp)
+
+            # Step A: Remove ONLY the selected watermark/overlay text spans
+            if text_rects_to_remove:
+                for tr in text_rects_to_remove:
+                    page.add_redact_annot(tr, fill=None)
+                page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_NONE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                    text=fitz.PDF_REDACT_TEXT_REMOVE,
+                )
+
+            # Integrity Restore: if a watermark letter's bbox clipped a preserved body text line,
+            # cleanly restore that exact preserved span at its original baseline & color!
+            if preserved_spans_snapshot:
+                after_text = page.get_text("text")
+                for sp in preserved_spans_snapshot:
+                    orig_txt = (sp.get("text") or "").strip()
+                    if orig_txt and orig_txt not in after_text:
+                        sb = fitz.Rect(*sp["bbox"])
+                        page.add_redact_annot(sb, fill=None)
+                        page.apply_redactions(
+                            images=fitz.PDF_REDACT_IMAGE_NONE,
+                            graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                            text=fitz.PDF_REDACT_TEXT_REMOVE,
+                        )
+                        orig_pt = fitz.Point(float(sp["origin"][0]), float(sp["origin"][1]))
+                        page.insert_text(
+                            orig_pt,
+                            sp["text"],
+                            fontsize=float(sp.get("size", 11)),
+                            fontname="helv",
+                            color=_int_to_hex(int(sp.get("color", 0))) and _hex_to_rgb(_int_to_hex(int(sp.get("color", 0)))),
+                            overlay=True,
+                        )
+
+            # Step B: Remove ONLY vector line-art shapes inside rect (WITHOUT touching text or images or fill!)
+            if remove_vector_shapes:
+                page.add_redact_annot(rect, fill=None)
+                page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_NONE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                    text=fitz.PDF_REDACT_TEXT_NONE,
+                )
 
             stats = {
-                "chars_removed": text_hits if remove_scattered_text else 0,
+                "chars_removed": chars_removed,
+                "body_spans_preserved": body_spans_preserved,
                 "vectors_removed": remove_vector_shapes,
                 "images_preserved": True,
                 "rasterized": False,

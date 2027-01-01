@@ -300,7 +300,7 @@ async function runDeepRemoveStamp(bbox, removeText = true, removeVectors = true)
     buildThumbnails();
     await loadPage(state.currentPage);
     toast(
-      `Removed ${data.stats.chars_removed} scattered char(s) + stamp vectors! Logos & BG color 100% untouched.`,
+      `Removed ${data.stats.chars_removed} stamp char(s) + vectors! Preserved ${data.stats.body_spans_preserved} body text span(s) & all logos.`,
       "success"
     );
   } catch (err) {

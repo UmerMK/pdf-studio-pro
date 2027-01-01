@@ -138,9 +138,44 @@ def test_deep_remove_circular_scattered_stamp_keeps_same_color_logo():
     print(f"[PASS] test_deep_remove_circular_scattered_stamp_keeps_same_color_logo (removed {stats['chars_removed']} chars, logo preserved!)")
 
 
+def test_surgical_remove_preserves_real_body_text_inside_stamp_box():
+    import math
+    le = LayersEngine()
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+
+    # Real black textbook sentence RIGHT INSIDE the stamp zone!
+    page.insert_text(fitz.Point(180, 300), "Important Textbook Formula E = mc2", fontsize=11, fontname="helv", color=(0.05, 0.05, 0.05))
+
+    # Red circular watermark stamp with rotated scattered letters directly over that sentence!
+    cx, cy, r = 250, 300, 58
+    page.draw_circle(fitz.Point(cx, cy), r, color=(0.8, 0.1, 0.1), width=2)
+    for idx, ch in enumerate("DEMO-TRIAL"):
+        ang = math.radians(idx * 30 - 90)
+        p_rot = fitz.Point(cx + r * math.cos(ang), cy + r * math.sin(ang))
+        mat = fitz.Matrix((idx * 30) + 15)
+        page.insert_text(p_rot, ch, fontsize=10, fontname="helv", color=(0.8, 0.1, 0.1), morph=(p_rot, mat))
+
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    cleaned, stats = le.remove_object_preserving_images_and_bg(
+        pdf_bytes, 0, [170, 220, 360, 380], remove_scattered_text=True, remove_vector_shapes=True, preserve_body_text=True
+    )
+    assert stats["body_spans_preserved"] >= 1
+    assert stats["chars_removed"] >= 10
+
+    d2 = fitz.open(stream=cleaned, filetype="pdf")
+    remaining_text = d2[0].get_text()
+    d2.close()
+    assert "Important Textbook Formula E = mc2" in remaining_text, f"Real text was wrongly deleted! Got: {remaining_text}"
+    print(f"[PASS] test_surgical_remove_preserves_real_body_text_inside_stamp_box (preserved {stats['body_spans_preserved']} real span(s), removed {stats['chars_removed']} stamp char(s)!)")
+
+
 if __name__ == "__main__":
     test_layers_detects_overlap_above_logo()
     test_move_image_preserves_alpha()
     test_move_text_keeps_logo_intact()
     test_deep_remove_circular_scattered_stamp_keeps_same_color_logo()
-    print("\nALL 4 LAYERS & DEEP STAMP TESTS PASSED!")
+    test_surgical_remove_preserves_real_body_text_inside_stamp_box()
+    print("\nALL 5 LAYERS & SURGICAL STAMP TESTS PASSED!")
