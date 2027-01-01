@@ -143,6 +143,13 @@ class MoveTextReq(BaseModel):
     dy: float = 0.0
 
 
+class DeepRemoveStampReq(BaseModel):
+    page_index: int
+    bbox: List[float]
+    remove_scattered_text: bool = True
+    remove_vector_shapes: bool = True
+
+
 # ---------------------------------------------------------------------------
 # Static Frontend
 # ---------------------------------------------------------------------------
@@ -584,6 +591,40 @@ def move_text(sid: str, req: MoveTextReq):
         raise HTTPException(404, "Session not found")
     except Exception as exc:
         raise HTTPException(500, f"Move text failed: {exc}")
+
+
+@app.get("/api/doc/{sid}/page/{page_index}/scattered-stamps")
+def get_scattered_stamps(sid: str, page_index: int):
+    try:
+        session = engine.get_session(sid)
+        return {"stamps": layers_engine.detect_scattered_circular_stamps(session.doc_bytes, page_index)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Scattered stamp scan failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/layers/deep-remove-stamp")
+def deep_remove_stamp(sid: str, req: DeepRemoveStampReq):
+    """
+    Remove a circular/scattered-letter stamp and its vector ring at the TRUE PDF object level.
+    ZERO rasterization: keeps background colors and underlying logos 100% untouched even if colors match!
+    """
+    try:
+        session = engine.get_session(sid)
+        new_bytes, stats = layers_engine.remove_object_preserving_images_and_bg(
+            session.doc_bytes,
+            req.page_index,
+            req.bbox,
+            remove_scattered_text=req.remove_scattered_text,
+            remove_vector_shapes=req.remove_vector_shapes,
+        )
+        session.push_state(new_bytes)
+        return {"stats": stats, "info": engine.get_document_info(sid)}
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Deep stamp remove failed: {exc}")
 
 
 # ---------------------------------------------------------------------------

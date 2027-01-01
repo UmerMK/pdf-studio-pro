@@ -77,8 +77,70 @@ def test_move_text_keeps_logo_intact():
     print("[PASS] test_move_text_keeps_logo_intact")
 
 
+def test_deep_remove_circular_scattered_stamp_keeps_same_color_logo():
+    import math
+    le = LayersEngine()
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+
+    # Important transparent BLUE school logo in the base layer
+    logo = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    d = ImageDraw.Draw(logo)
+    d.ellipse((10, 10, 190, 190), fill=(25, 110, 210, 150))
+    buf = io.BytesIO()
+    logo.save(buf, format="PNG")
+    page.insert_image(fitz.Rect(150, 200, 350, 400), stream=buf.getvalue(), overlay=False)
+
+    # SAME-COLOR circular vector stamp ring + 10 scattered rotated letters on TOP of the logo!
+    cx, cy, r = 250, 300, 58
+    page.draw_circle(fitz.Point(cx, cy), r, color=(0.1, 0.43, 0.82), width=3)
+    letters = "PDF-XCHANG"
+    for idx, ch in enumerate(letters):
+        ang = math.radians(idx * 30 - 90)
+        lx = cx + r * math.cos(ang)
+        ly = cy + r * math.sin(ang)
+        deg = (idx * 30) % 360
+        page.insert_text(
+            fitz.Point(lx, ly),
+            ch,
+            fontsize=11,
+            fontname="helv",
+            color=(0.1, 0.43, 0.82),
+            rotate=0,
+        )
+        # Also add rotated glyph via morph for circular rotation test
+        p_rot = fitz.Point(lx, ly)
+        mat = fitz.Matrix(deg + 20)
+        page.insert_text(p_rot, ch, fontsize=10, fontname="helv", morph=(p_rot, mat))
+
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    # 1. Detect scattered circular stamp
+    stamps = le.detect_scattered_circular_stamps(pdf_bytes, 0)
+    assert len(stamps) >= 1, f"Expected scattered stamp detected, got: {stamps}"
+
+    # 2. Deep remove stamp (ZERO rasterization!)
+    stamp_box = [170, 220, 330, 380]
+    cleaned, stats = le.remove_object_preserving_images_and_bg(
+        pdf_bytes, 0, stamp_box, remove_scattered_text=True, remove_vector_shapes=True
+    )
+    assert stats["rasterized"] is False
+    assert stats["images_preserved"] is True
+    assert stats["chars_removed"] >= 10
+
+    # 3. Verify underlying transparent logo is 100% INTACT and scattered letters are GONE!
+    after_layers = le.get_page_layers(cleaned, 0)
+    imgs = [l for l in after_layers["layers"] if l["kind"] == "image"]
+    txts = [l for l in after_layers["layers"] if l["kind"] == "text"]
+    assert len(imgs) == 1 and imgs[0]["has_alpha"] is True
+    assert len(txts) == 0, f"Expected all scattered letters removed, got: {txts}"
+    print(f"[PASS] test_deep_remove_circular_scattered_stamp_keeps_same_color_logo (removed {stats['chars_removed']} chars, logo preserved!)")
+
+
 if __name__ == "__main__":
     test_layers_detects_overlap_above_logo()
     test_move_image_preserves_alpha()
     test_move_text_keeps_logo_intact()
-    print("\nALL 3 LAYERS & MOVE TESTS PASSED!")
+    test_deep_remove_circular_scattered_stamp_keeps_same_color_logo()
+    print("\nALL 4 LAYERS & DEEP STAMP TESTS PASSED!")

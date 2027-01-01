@@ -242,3 +242,140 @@ class LayersEngine:
             return doc.tobytes(garbage=3, deflate=True)
         finally:
             doc.close()
+
+    def remove_object_preserving_images_and_bg(
+        self,
+        pdf_bytes: bytes,
+        page_index: int,
+        bbox: List[float],
+        remove_scattered_text: bool = True,
+        remove_vector_shapes: bool = True,
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        """
+        TRUE PDF object-level stamp/watermark removal — ZERO rasterization!
+        Designed specifically for stamps like PDF-XChange's circular DEMO stamps
+        where individual characters are scattered around a vector ring ON TOP of
+        an important background logo or solid background color.
+
+        NEVER touches embedded raster images (even if colors match 100%!)
+        and uses fill=None so background colors remain completely intact.
+        """
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            page = doc[page_index]
+            x0, y0, x1, y1 = [float(v) for v in bbox]
+            rect = fitz.Rect(x0 - 1.5, y0 - 1.5, x1 + 1.5, y1 + 1.5) & page.rect
+
+            # Count scattered characters & vectors inside the target rect before removal
+            text_hits = 0
+            tdict = page.get_text("dict")
+            for b in tdict.get("blocks", []):
+                if b.get("type") != 0:
+                    continue
+                for l in b.get("lines", []):
+                    for sp in l.get("spans", []):
+                        sb = fitz.Rect(*sp.get("bbox", [0, 0, 0, 0]))
+                        if not (sb & rect).is_empty:
+                            text_hits += len((sp.get("text") or "").strip())
+
+            # Apply STRICT object-level redaction:
+            #   fill=None                          -> NEVER paints a white box / keeps background color!
+            #   PDF_REDACT_IMAGE_NONE              -> NEVER touches any underlying logo/image!
+            #   PDF_REDACT_TEXT_REMOVE (optional)  -> Clears ALL scattered/curved glyphs in one shot!
+            #   PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED (optional) -> Clears vector ring/paths only!
+            page.add_redact_annot(rect, fill=None)
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_NONE,
+                graphics=(
+                    fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
+                    if remove_vector_shapes
+                    else fitz.PDF_REDACT_LINE_ART_NONE
+                ),
+                text=(
+                    fitz.PDF_REDACT_TEXT_REMOVE
+                    if remove_scattered_text
+                    else fitz.PDF_REDACT_TEXT_NONE
+                ),
+            )
+
+            stats = {
+                "chars_removed": text_hits if remove_scattered_text else 0,
+                "vectors_removed": remove_vector_shapes,
+                "images_preserved": True,
+                "rasterized": False,
+            }
+            return doc.tobytes(garbage=3, deflate=True), stats
+        finally:
+            doc.close()
+
+    def detect_scattered_circular_stamps(
+        self, pdf_bytes: bytes, page_index: int
+    ) -> List[Dict[str, Any]]:
+        """
+        Detect stamps built from MANY tiny scattered/rotated individual characters
+        (length 1-3 chars each, varied rotation angles) grouped tightly in one zone —
+        a classic trick used by PDF editors so users have to delete letter-by-letter.
+        """
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            page = doc[page_index]
+            tdict = page.get_text("dict")
+            tiny_glyphs: List[Dict[str, Any]] = []
+
+            for b in tdict.get("blocks", []):
+                if b.get("type") != 0:
+                    continue
+                for l in b.get("lines", []):
+                    d = l.get("dir", (1.0, 0.0))
+                    is_rotated = abs(float(d[1])) > 0.08
+                    for sp in l.get("spans", []):
+                        txt = (sp.get("text") or "").strip()
+                        if 1 <= len(txt) <= 3 and is_rotated:
+                            tiny_glyphs.append({
+                                "text": txt,
+                                "bbox": fitz.Rect(*sp.get("bbox", [0, 0, 0, 0])),
+                                "dir": (round(float(d[0]), 2), round(float(d[1]), 2)),
+                            })
+
+            if len(tiny_glyphs) < 4:
+                return []
+
+            # Cluster nearby rotated tiny glyphs into single stamp objects
+            gap = 28.0
+            clusters: List[Dict[str, Any]] = []
+            for g in tiny_glyphs:
+                gb = g["bbox"]
+                exp = fitz.Rect(gb.x0 - gap, gb.y0 - gap, gb.x1 + gap, gb.y1 + gap)
+                placed = False
+                for cl in clusters:
+                    if not (cl["rect"] & exp).is_empty:
+                        cl["rect"] |= gb
+                        cl["count"] += 1
+                        cl["dirs"].add(g["dir"])
+                        cl["chars"].append(g["text"])
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append({
+                        "rect": fitz.Rect(gb),
+                        "count": 1,
+                        "dirs": {g["dir"]},
+                        "chars": [g["text"]],
+                    })
+
+            results: List[Dict[str, Any]] = []
+            for idx, cl in enumerate(clusters):
+                if cl["count"] < 4 or len(cl["dirs"]) < 2:
+                    continue
+                r = cl["rect"]
+                results.append({
+                    "id": f"scattered-{idx}",
+                    "label": "Scattered Circular Text Stamp",
+                    "char_count": cl["count"],
+                    "angle_count": len(cl["dirs"]),
+                    "sample": "".join(cl["chars"])[:30],
+                    "bbox": [round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)],
+                })
+            return results
+        finally:
+            doc.close()

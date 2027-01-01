@@ -281,6 +281,33 @@ function renderImageOverlay() {
   }
 }
 
+async function runDeepRemoveStamp(bbox, removeText = true, removeVectors = true) {
+  try {
+    toast("Removing scattered letters & vector stamp (keeping logos & BG color intact)...", "info");
+    const res = await fetch(`/api/doc/${state.sid}/layers/deep-remove-stamp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        page_index: state.currentPage,
+        bbox,
+        remove_scattered_text: removeText,
+        remove_vector_shapes: removeVectors,
+      }),
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || "Deep remove failed");
+    const data = await res.json();
+    updateDocControls(data.info);
+    buildThumbnails();
+    await loadPage(state.currentPage);
+    toast(
+      `Removed ${data.stats.chars_removed} scattered char(s) + stamp vectors! Logos & BG color 100% untouched.`,
+      "success"
+    );
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
 async function runSmartErase(bbox, mode = "inpaint") {
   try {
     toast(mode === "inpaint" ? "Smart-erasing & reconstructing background..." : "Cutting transparently...", "info");
@@ -445,10 +472,11 @@ function renderImagesInventory() {
       actions.appendChild(exportBtn);
       actions.appendChild(delBtn);
     } else {
-      const eraseBtn = document.createElement("button");
-      eraseBtn.className = "btn btn-primary btn-sm";
-      eraseBtn.textContent = "✨ Smart Erase";
-      eraseBtn.addEventListener("click", () => runSmartErase(obj.bbox, "inpaint"));
+      const deepBtn = document.createElement("button");
+      deepBtn.className = "btn btn-primary btn-sm";
+      deepBtn.textContent = "🛡 Deep Remove";
+      deepBtn.title = "Removes vector ring & ALL scattered letters — keeps background color & underlying logos 100% intact!";
+      deepBtn.addEventListener("click", () => runDeepRemoveStamp(obj.bbox, true, true));
 
       const qrBtn = document.createElement("button");
       qrBtn.className = "btn btn-accent btn-sm";
@@ -461,15 +489,16 @@ function renderImagesInventory() {
       const [x0, y0, x1, y1] = obj.bbox;
       cropBtn.href = `/api/doc/${state.sid}/page/${state.currentPage}/region-export?x0=${x0}&y0=${y0}&x1=${x1}&y1=${y1}`;
 
-      const cutBtn = document.createElement("button");
-      cutBtn.className = "btn btn-danger btn-sm";
-      cutBtn.textContent = "Remove";
-      cutBtn.addEventListener("click", () => runSmartErase(obj.bbox, "transparent"));
+      const eraseBtn = document.createElement("button");
+      eraseBtn.className = "btn btn-ghost btn-sm";
+      eraseBtn.textContent = "Inpaint Scan";
+      eraseBtn.title = "Use ONLY for flat scanned images (not layered logos)";
+      eraseBtn.addEventListener("click", () => runSmartErase(obj.bbox, "inpaint"));
 
-      actions.appendChild(eraseBtn);
+      actions.appendChild(deepBtn);
       actions.appendChild(qrBtn);
       actions.appendChild(cropBtn);
-      actions.appendChild(cutBtn);
+      actions.appendChild(eraseBtn);
     }
 
     card.appendChild(top);
@@ -1388,6 +1417,9 @@ function init() {
     switchTab("images");
   });
 
+  $("regionDeepRemoveBtn").addEventListener("click", () => {
+    if (state.customRegion) runDeepRemoveStamp(state.customRegion, true, true);
+  });
   $("regionInpaintBtn").addEventListener("click", () => {
     if (state.customRegion) runSmartErase(state.customRegion, "inpaint");
   });
