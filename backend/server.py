@@ -14,7 +14,9 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from document_diagnostics import DocumentDiagnostics
 from layers_engine import LayersEngine
+from page_manager import PageManager
 from pdf_engine import PDFEngine
 from transparency_engine import TransparencyEngine
 from watermark_inspector import WatermarkInspector
@@ -23,11 +25,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 TEMP_DIR = BASE_DIR / ".runtime_cache"
 
-app = FastAPI(title="PDF Studio Pro", version="2.2.0")
+app = FastAPI(title="PDF Studio Pro", version="2.4.0")
 engine = PDFEngine(temp_dir=TEMP_DIR)
 wm_inspector = WatermarkInspector()
 transparency_engine = TransparencyEngine()
 layers_engine = LayersEngine()
+diagnostics_engine = DocumentDiagnostics()
+page_manager = PageManager()
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +154,15 @@ class DeepRemoveStampReq(BaseModel):
     remove_vector_shapes: bool = True
 
 
+class PageOpReq(BaseModel):
+    page_index: int
+    degrees: int = 90
+
+
+class ReorderPagesReq(BaseModel):
+    order: List[int]
+
+
 class SimilarWatermarksReq(BaseModel):
     sample_text: str = ""
     sample_font: str = ""
@@ -198,7 +211,7 @@ def doc_info(sid: str):
 
 
 @app.get("/api/doc/{sid}/page/{page_index}/render")
-def render_page(sid: str, page_index: int, zoom: float = Query(1.6, ge=0.4, le=4.0)):
+def render_page(sid: str, page_index: int, zoom: float = Query(1.6, ge=0.1, le=4.0)):
     try:
         png_bytes, _, _ = engine.render_page_png(sid, page_index, zoom=zoom)
         return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
@@ -699,6 +712,156 @@ def transparency_compare(sid: str, page_index: int, zoom: float = Query(1.1, ge=
         raise HTTPException(404, "Session not found")
     except Exception as exc:
         raise HTTPException(500, f"Comparison failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Document Health & Preflight Diagnostics + Page Management APIs
+# ---------------------------------------------------------------------------
+
+@app.get("/api/doc/{sid}/diagnostics")
+def document_diagnostics(sid: str):
+    try:
+        session = engine.get_session(sid)
+        return diagnostics_engine.analyze(session.doc_bytes)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(500, f"Diagnostics failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/pages/rotate")
+def page_rotate(sid: str, req: PageOpReq):
+    try:
+        session = engine.get_session(sid)
+        new_bytes = page_manager.rotate_page(session.doc_bytes, req.page_index, req.degrees)
+        session.push_state(new_bytes)
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Rotate failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/pages/duplicate")
+def page_duplicate(sid: str, req: PageOpReq):
+    try:
+        session = engine.get_session(sid)
+        new_bytes = page_manager.duplicate_page(session.doc_bytes, req.page_index)
+        session.push_state(new_bytes)
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Duplicate failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/pages/delete")
+def page_delete(sid: str, req: PageOpReq):
+    try:
+        session = engine.get_session(sid)
+        new_bytes = page_manager.delete_page(session.doc_bytes, req.page_index)
+        session.push_state(new_bytes)
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Delete failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/pages/add-blank")
+def page_add_blank(sid: str, req: PageOpReq):
+    try:
+        session = engine.get_session(sid)
+        new_bytes = page_manager.insert_blank_page(session.doc_bytes, req.page_index)
+        session.push_state(new_bytes)
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Insert blank page failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/pages/reorder")
+def page_reorder(sid: str, req: ReorderPagesReq):
+    try:
+        session = engine.get_session(sid)
+        new_bytes = page_manager.reorder_pages(session.doc_bytes, req.order)
+        session.push_state(new_bytes)
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Reorder failed: {exc}")
+
+
+@app.post("/api/doc/{sid}/pages/merge")
+async def page_merge(sid: str, file: UploadFile = File(...)):
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(400, "Please upload a valid .pdf file to merge.")
+    data = await file.read()
+    try:
+        session = engine.get_session(sid)
+        new_bytes = page_manager.merge_pdf(session.doc_bytes, data)
+        session.push_state(new_bytes)
+        return engine.get_document_info(sid)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Merge failed: {exc}")
+
+
+@app.get("/api/doc/{sid}/export-custom")
+def export_custom(
+    sid: str,
+    pages: str = Query(""),
+    filename: str = Query(""),
+    compress: bool = Query(True),
+):
+    """Export full PDF or custom page range (e.g. '1-2,4') with optional deflate compression."""
+    try:
+        session = engine.get_session(sid)
+        info = engine.get_document_info(sid)
+        total = info["page_count"]
+
+        if not pages.strip():
+            indices = list(range(total))
+        else:
+            indices = []
+            for part in pages.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    start = max(1, int(a.strip()))
+                    end = min(total, int(b.strip()))
+                    indices.extend(range(start - 1, end))
+                else:
+                    idx = int(part) - 1
+                    if 0 <= idx < total:
+                        indices.append(idx)
+            # deduplicate preserving order
+            seen = set()
+            indices = [i for i in indices if not (i in seen or seen.add(i))]
+
+        out_bytes = page_manager.export_range(session.doc_bytes, indices, compress=compress)
+        out_name = filename.strip() or (
+            session.filename[:-4] + "_edited.pdf"
+            if session.filename.lower().endswith(".pdf")
+            else session.filename + "_edited.pdf"
+        )
+        if not out_name.lower().endswith(".pdf"):
+            out_name += ".pdf"
+        out_name = "".join(c for c in out_name if c.isalnum() or c in " ._-()") or "edited.pdf"
+        return Response(
+            content=out_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+        )
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    except Exception as exc:
+        raise HTTPException(400, f"Custom export failed: {exc}")
 
 
 # ---------------------------------------------------------------------------

@@ -76,6 +76,8 @@
 
       <div class="toolbar-right">
         <span class="badge-live" id="docNameBadge">No file open</span>
+        <button class="icon-btn" id="themeToggleBtn" title="Toggle Dark / Light Mode">☀</button>
+        <button class="btn btn-ghost" id="healthBtn" disabled title="Document Health & Preflight Diagnostics">Health</button>
         <button class="btn btn-ghost" id="compareBtn" disabled title="Before/After Compare & Transparency Diagnostics">Compare</button>
         <button class="btn btn-accent" id="downloadBtn" disabled>Export PDF</button>
       </div>
@@ -88,6 +90,18 @@
         <div class="panel-header">
           <span>Pages</span>
           <span class="pill" id="pageCountPill">0</span>
+        </div>
+        <div class="page-ops-bar">
+          <button class="icon-btn" id="pgRotateBtn" disabled title="Rotate current page 90°">↻</button>
+          <button class="icon-btn" id="pgDupBtn" disabled title="Duplicate current page">⧉</button>
+          <button class="icon-btn" id="pgBlankBtn" disabled title="Insert blank page after current">＋</button>
+          <button class="icon-btn" id="pgDelBtn" disabled title="Delete current page">🗑</button>
+        </div>
+        <div style="padding:0 10px 8px; border-bottom:1px solid var(--border);">
+          <label class="btn btn-outline full btn-sm file-btn" title="Merge another PDF to the end of this document">
+            <span>+ Merge PDF</span>
+            <input type="file" id="mergePdfUpload" accept="application/pdf" hidden />
+          </label>
         </div>
         <div class="pages-list" id="pagesList">
           <div class="empty-hint">Open a PDF to view pages</div>
@@ -446,6 +460,55 @@
       <div class="modal-footer">
         <button class="btn btn-ghost" id="closeCompareBtn2">Close</button>
         <button class="btn btn-accent" id="confirmExportBtn">Validated Export PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Document Health Dashboard Modal -->
+  <div class="modal-backdrop hidden" id="healthModal">
+    <div class="modal-card" style="width:min(680px,95vw);">
+      <div class="modal-header">
+        <div>
+          <h3>Document Health &amp; Preflight Dashboard</h3>
+          <div class="muted" id="healthSummaryText">Live structural inspection of your PDF.</div>
+        </div>
+        <button class="icon-btn" id="closeHealthBtn" title="Close">✕</button>
+      </div>
+      <div style="padding:14px 18px; overflow-y:auto; flex:1;" id="healthFindingsList"></div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="closeHealthBtn2">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Export Center Modal -->
+  <div class="modal-backdrop hidden" id="exportModal">
+    <div class="modal-card" style="width:min(480px,95vw);">
+      <div class="modal-header">
+        <div>
+          <h3>Export Center</h3>
+          <div class="muted">No promotional watermark is ever added.</div>
+        </div>
+        <button class="icon-btn" id="closeExportBtn" title="Close">✕</button>
+      </div>
+      <div style="padding:16px 18px; display:flex; flex-direction:column; gap:12px;">
+        <div class="field" style="margin:0;">
+          <label for="exportFilename">Output Filename</label>
+          <input type="text" id="exportFilename" placeholder="document_edited.pdf" />
+        </div>
+        <div class="field" style="margin:0;">
+          <label for="exportPageRange">Page Range <span class="muted" style="text-transform:none;">(leave blank for all pages, e.g. 1-2,4)</span></label>
+          <input type="text" id="exportPageRange" placeholder="All pages" />
+        </div>
+        <label class="toggle-row" style="margin:0;">
+          <input type="checkbox" id="exportCompress" checked />
+          <span>Optimize / Compress streams (keeps transparency &amp; vectors)</span>
+        </label>
+        <div id="exportPreflightBox" class="compare-status ok" style="margin:0;"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="closeExportBtn2">Cancel</button>
+        <button class="btn btn-accent" id="doExportCustomBtn">Download PDF</button>
       </div>
     </div>
   </div>

@@ -1204,11 +1204,23 @@ class PDFEngine:
             seen_img_keys = set()
             large_images: List[List[float]] = []
 
-            for info in page.get_image_info(xrefs=True):
+            # Count how many instances share each underlying image xref (Image Asset vs Instance!)
+            raw_img_infos = page.get_image_info(xrefs=True)
+            xref_instance_counts: Dict[int, int] = {}
+            for info in raw_img_infos:
+                xr = int(info.get("xref", 0))
+                if xr > 0:
+                    xref_instance_counts[xr] = xref_instance_counts.get(xr, 0) + 1
+
+            for info in raw_img_infos:
                 xref = int(info.get("xref", 0))
                 bbox = [round(float(v), 2) for v in info.get("bbox", [0, 0, 0, 0])]
                 rw, rh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                orig_w, orig_h = int(info.get("width", 0)), int(info.get("height", 0))
+                # Filter out tiny 1x1 degenerate mask/spacer artifacts so Object Inspector stays clean
                 if rw < 6 or rh < 6:
+                    continue
+                if orig_w > 0 and orig_h > 0 and orig_w <= 2 and orig_h <= 2:
                     continue
                 key = (xref, round(bbox[0], 1), round(bbox[1], 1))
                 if key in seen_img_keys:
@@ -1218,7 +1230,6 @@ class PDFEngine:
                 thumb = ""
                 label = "Photo / Image"
                 ext = "png"
-                orig_w, orig_h = int(info.get("width", 0)), int(info.get("height", 0))
 
                 if xref > 0:
                     try:
@@ -1253,6 +1264,7 @@ class PDFEngine:
                         "height_pt": round(rh, 1),
                         "ext": ext,
                         "thumbnail": thumb,
+                        "asset_occurrences": xref_instance_counts.get(xref, 1) if xref > 0 else 1,
                     }
                 )
                 obj_id += 1

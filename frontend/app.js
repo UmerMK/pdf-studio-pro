@@ -121,9 +121,14 @@ function updateDocControls(info) {
   docNameBadge.textContent = info.filename;
   pageCountPill.textContent = info.page_count;
   compareBtn.disabled = false;
+  $("healthBtn").disabled = false;
   downloadBtn.disabled = false;
   undoBtn.disabled = !info.can_undo;
   redoBtn.disabled = !info.can_redo;
+  $("pgRotateBtn").disabled = false;
+  $("pgDupBtn").disabled = false;
+  $("pgBlankBtn").disabled = false;
+  $("pgDelBtn").disabled = info.page_count <= 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -181,12 +186,48 @@ function buildThumbnails() {
     const card = document.createElement("div");
     card.className = `page-thumb ${p.index === state.currentPage ? "active" : ""}`;
     card.dataset.page = p.index;
+
+    const imgWrap = document.createElement("div");
+    imgWrap.className = "thumb-wrap";
     const img = document.createElement("img");
+    img.alt = `Page ${p.index + 1}`;
+    img.loading = "lazy";
     img.src = `/api/doc/${state.sid}/page/${p.index}/render?zoom=0.25&t=${Date.now()}`;
+    img.onerror = () => {
+      imgWrap.innerHTML = `<div class="thumb-fallback">P.${p.index + 1}</div>`;
+    };
+    imgWrap.appendChild(img);
+
     const label = document.createElement("span");
     label.textContent = `Page ${p.index + 1}`;
-    card.appendChild(img);
+    card.appendChild(imgWrap);
     card.appendChild(label);
+    card.draggable = true;
+    card.addEventListener("dragstart", (e) => {
+      e.dataTransfer.setData("text/plain", String(p.index));
+      card.style.opacity = "0.5";
+    });
+    card.addEventListener("dragend", () => {
+      card.style.opacity = "1";
+    });
+    card.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      card.style.borderColor = "#10b981";
+    });
+    card.addEventListener("dragleave", () => {
+      card.style.borderColor = "";
+    });
+    card.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      card.style.borderColor = "";
+      const fromIdx = parseInt(e.dataTransfer.getData("text/plain"), 10);
+      const toIdx = p.index;
+      if (Number.isNaN(fromIdx) || fromIdx === toIdx) return;
+      const order = state.docInfo.pages.map((pg) => pg.index);
+      const [moved] = order.splice(fromIdx, 1);
+      order.splice(toIdx, 0, moved);
+      await runPageOp("reorder", { order }, `Moved page ${fromIdx + 1} → ${toIdx + 1}!`);
+    });
     card.addEventListener("click", () => loadPage(p.index));
     pagesList.appendChild(card);
   }
@@ -1713,8 +1754,145 @@ function init() {
 
   $("undoBtn").addEventListener("click", doUndo);
   $("redoBtn").addEventListener("click", doRedo);
-  $("downloadBtn").addEventListener("click", () => {
-    if (state.sid) window.location.href = `/api/doc/${state.sid}/download`;
+  $("downloadBtn").addEventListener("click", openExportModal);
+  $("healthBtn").addEventListener("click", openHealthModal);
+  $("closeHealthBtn").addEventListener("click", () => $("healthModal").classList.add("hidden"));
+  $("closeHealthBtn2").addEventListener("click", () => $("healthModal").classList.add("hidden"));
+  $("closeExportBtn").addEventListener("click", () => $("exportModal").classList.add("hidden"));
+  $("closeExportBtn2").addEventListener("click", () => $("exportModal").classList.add("hidden"));
+  $("doExportCustomBtn").addEventListener("click", () => {
+    if (!state.sid) return;
+    const fn = encodeURIComponent($("exportFilename").value.trim());
+    const pr = encodeURIComponent($("exportPageRange").value.trim());
+    const cp = $("exportCompress").checked ? "true" : "false";
+    window.location.href = `/api/doc/${state.sid}/export-custom?pages=${pr}&filename=${fn}&compress=${cp}`;
+    $("exportModal").classList.add("hidden");
+  });
+  $("mergePdfUpload").addEventListener("change", async (e) => {
+    const f = e.target.files[0];
+    if (!f || !state.sid) return;
+    const fd = new FormData();
+    fd.append("file", f);
+    try {
+      const res = await fetch(`/api/doc/${state.sid}/pages/merge`, { method: "POST", body: fd });
+      if (!res.ok) throw new Error((await res.json()).detail || "Merge failed");
+      updateDocControls(await res.json());
+      buildThumbnails();
+      await loadPage(state.currentPage);
+      toast(`Merged "${f.name}" successfully!`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+    e.target.value = "";
+  });
+
+  async function openHealthModal() {
+    if (!state.sid) return;
+    try {
+      const res = await fetch(`/api/doc/${state.sid}/diagnostics`);
+      if (!res.ok) throw new Error((await res.json()).detail || "Diagnostics failed");
+      const data = await res.json();
+      $("healthSummaryText").textContent = `${data.page_count} page(s) · ${data.counts.critical} critical · ${data.counts.warning} warning · ${data.counts.passed} passed`;
+      const list = $("healthFindingsList");
+      list.innerHTML = "";
+      for (const f of data.findings) {
+        const card = document.createElement("div");
+        card.className = "wm-card";
+        card.style.marginBottom = "8px";
+        const color =
+          f.severity === "critical" ? "#ef4444" :
+          f.severity === "warning" ? "#f59e0b" :
+          f.severity === "passed" ? "#10b981" : "#3b82f6";
+        card.style.borderLeftColor = color;
+        card.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="color:${color};text-transform:uppercase;font-size:11px;">${f.severity} · ${f.category}</strong>
+            ${f.page >= 0 ? `<button class="btn btn-ghost btn-sm">Go to P.${f.page + 1}</button>` : ""}
+          </div>
+          <div style="font-weight:600;">${f.title}</div>
+          <div class="muted">${f.detail}</div>
+          ${f.suggestion ? `<div style="font-size:11px;color:#93c5fd;">Tip: ${f.suggestion}</div>` : ""}
+        `;
+        const goBtn = card.querySelector("button");
+        if (goBtn) {
+          goBtn.addEventListener("click", () => {
+            $("healthModal").classList.add("hidden");
+            loadPage(f.page);
+          });
+        }
+        list.appendChild(card);
+      }
+      $("healthModal").classList.remove("hidden");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function openExportModal() {
+    if (!state.sid || !state.docInfo) return;
+    const base = state.docInfo.filename.replace(/\.pdf$/i, "");
+    $("exportFilename").value = `${base}_edited.pdf`;
+    $("exportPageRange").value = "";
+    const box = $("exportPreflightBox");
+    box.className = "compare-status ok";
+    box.textContent = "Checking preflight status...";
+    $("exportModal").classList.remove("hidden");
+    try {
+      const res = await fetch(`/api/doc/${state.sid}/diagnostics`);
+      if (res.ok) {
+        const d = await res.json();
+        if (d.signatures > 0) {
+          box.className = "compare-status warn";
+          box.textContent = `Warning: ${d.signatures} digital signature(s) found. Editing may invalidate signatures.`;
+        } else if (d.counts.warning > 0) {
+          box.className = "compare-status warn";
+          box.textContent = `Preflight: ${d.counts.warning} warning(s). Check Health dashboard if needed.`;
+        } else {
+          box.className = "compare-status ok";
+          box.textContent = `Preflight passed (${d.page_count} page(s), transparency & vectors preserved).`;
+        }
+      }
+    } catch (_) {}
+  }
+  $("themeToggleBtn").addEventListener("click", () => {
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    document.documentElement.setAttribute("data-theme", isLight ? "dark" : "light");
+    $("themeToggleBtn").textContent = isLight ? "☀" : "☾";
+  });
+
+  async function runPageOp(endpoint, body, msg) {
+    if (!state.sid) return;
+    try {
+      const res = await fetch(`/api/doc/${state.sid}/pages/${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error((await res.json()).detail || "Page operation failed");
+      const info = await res.json();
+      updateDocControls(info);
+      const nextIdx = Math.min(state.currentPage, info.page_count - 1);
+      buildThumbnails();
+      await loadPage(nextIdx);
+      toast(msg, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  $("pgRotateBtn").addEventListener("click", () =>
+    runPageOp("rotate", { page_index: state.currentPage, degrees: 90 }, "Page rotated 90°!")
+  );
+  $("pgDupBtn").addEventListener("click", () =>
+    runPageOp("duplicate", { page_index: state.currentPage }, "Page duplicated!")
+  );
+  $("pgBlankBtn").addEventListener("click", () =>
+    runPageOp("add-blank", { page_index: state.currentPage }, "Blank page inserted!")
+  );
+  $("pgDelBtn").addEventListener("click", () => {
+    if (confirm(`Delete page ${state.currentPage + 1}? You can undo with Ctrl+Z.`)) {
+      runPageOp("delete", { page_index: state.currentPage }, "Page deleted!");
+    }
   });
   compareBtn.addEventListener("click", openCompareModal);
   $("closeCompareBtn").addEventListener("click", () => $("compareModal").classList.add("hidden"));
