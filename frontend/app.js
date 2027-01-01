@@ -241,6 +241,10 @@ async function loadPage(index) {
   renderImagesInventory();
   loadLayersPanel();
   zoomLabel.textContent = `${Math.round((state.zoom / 1.4) * 100)}%`;
+  const total = state.docInfo ? state.docInfo.page_count : 1;
+  $("pageNavLabel").textContent = `${index + 1} / ${total}`;
+  $("prevPageBtn").disabled = index <= 0;
+  $("nextPageBtn").disabled = index >= total - 1;
 }
 
 function clearAllSelections() {
@@ -516,16 +520,16 @@ function renderImagesInventory() {
       const [x0, y0, x1, y1] = obj.bbox;
       cropBtn.href = `/api/doc/${state.sid}/page/${state.currentPage}/region-export?x0=${x0}&y0=${y0}&x1=${x1}&y1=${y1}`;
 
-      const eraseBtn = document.createElement("button");
-      eraseBtn.className = "btn btn-ghost btn-sm";
-      eraseBtn.textContent = "Inpaint Scan";
-      eraseBtn.title = "Use ONLY for flat scanned images (not layered logos)";
-      eraseBtn.addEventListener("click", () => runSmartErase(obj.bbox, "inpaint"));
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-danger btn-sm";
+      delBtn.textContent = "Delete";
+      delBtn.title = "Remove this stamp/graphic cleanly (keeps background color & images)";
+      delBtn.addEventListener("click", () => runDeepRemoveStamp(obj.bbox, true, true));
 
       actions.appendChild(deepBtn);
       actions.appendChild(qrBtn);
       actions.appendChild(cropBtn);
-      actions.appendChild(eraseBtn);
+      actions.appendChild(delBtn);
     }
 
     card.appendChild(top);
@@ -593,6 +597,11 @@ function selectSpanForEdit(sp, boxEl) {
   $("editTextColor").value = sp.color;
   $("editTextColorHex").value = sp.color;
   $("editFontSelect").value = sp.suggested_font_id || "base14:helv";
+
+  // Reset Background Color to Transparent (none) by default
+  $("useBgColorToggle").checked = false;
+  $("solidBgWrap").classList.add("hidden");
+  $("bgTransparentPill").classList.remove("hidden");
 }
 
 function openAddTextForm(pdfX, pdfY) {
@@ -630,7 +639,7 @@ async function applyTextEdit(deleteMode = false) {
 
   try {
     if (state.selectedSpan) {
-      const removeMode = document.querySelector('input[name="removeMode"]:checked').value;
+      const useBg = $("useBgColorToggle").checked;
       const payload = {
         page_index: state.currentPage,
         bbox: state.selectedSpan.bbox,
@@ -639,7 +648,7 @@ async function applyTextEdit(deleteMode = false) {
         font_id: fontId,
         font_size: fontSize,
         color_hex: colorHex,
-        remove_mode: removeMode,
+        remove_mode: useBg ? "solid" : "transparent",
         bg_fill_hex: $("solidBgHex").value.trim() || "#ffffff",
       };
       const res = await fetch(`/api/doc/${state.sid}/edit-text`, {
@@ -1654,11 +1663,43 @@ function init() {
   $("deleteTextBtn").addEventListener("click", () => applyTextEdit(true));
   $("cancelEditBtn").addEventListener("click", closeEditForm);
 
-  document.querySelectorAll('input[name="removeMode"]').forEach((r) => {
-    r.addEventListener("change", () => {
-      $("solidBgWrap").classList.toggle("hidden", r.value !== "solid" || !r.checked);
-    });
+  $("editTextContent").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      applyTextEdit(false);
+    }
   });
+
+  $("useBgColorToggle").addEventListener("change", () => {
+    const on = $("useBgColorToggle").checked;
+    $("solidBgWrap").classList.toggle("hidden", !on);
+    $("bgTransparentPill").classList.toggle("hidden", on);
+  });
+
+  $("prevPageBtn").addEventListener("click", async () => {
+    if (state.sid && state.currentPage > 0) await loadPage(state.currentPage - 1);
+  });
+  $("nextPageBtn").addEventListener("click", async () => {
+    if (state.sid && state.docInfo && state.currentPage < state.docInfo.page_count - 1) {
+      await loadPage(state.currentPage + 1);
+    }
+  });
+
+  // Smooth Ctrl + Mouse Wheel Zoom inside the PDF viewport
+  $("viewport").addEventListener(
+    "wheel",
+    async (e) => {
+      if (!e.ctrlKey || !state.sid) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.2 : -0.2;
+      const next = Math.max(0.6, Math.min(3.0, +(state.zoom + delta).toFixed(2)));
+      if (next !== state.zoom) {
+        state.zoom = next;
+        await loadPage(state.currentPage);
+      }
+    },
+    { passive: false }
+  );
 
   $("zoomInBtn").addEventListener("click", async () => {
     state.zoom = Math.min(3.0, +(state.zoom + 0.25).toFixed(2));

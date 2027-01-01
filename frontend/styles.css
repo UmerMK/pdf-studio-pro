@@ -267,15 +267,38 @@ body {
   white-space: nowrap;
 }
 
+/* Clean, visible scrollbars everywhere */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #3b4b66 #0f141c;
+}
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+*::-webkit-scrollbar-track {
+  background: #0f141c;
+}
+*::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 99px;
+  border: 2px solid #0f141c;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
 /* Workspace Layout */
 .workspace {
   flex: 1;
+  min-height: 0;
   display: flex;
   overflow: hidden;
 }
 
 .sidebar-left {
   width: 180px;
+  min-height: 0;
   background: var(--bg-panel);
   border-right: 1px solid var(--border);
   display: flex;
@@ -372,6 +395,8 @@ body {
 /* Viewport */
 .viewport {
   flex: 1;
+  min-height: 0;
+  min-width: 0;
   overflow: auto;
   background: #0a0e14;
   background-image: radial-gradient(#1f2937 1px, transparent 1px);
@@ -941,19 +966,33 @@ body {
   color: var(--text-muted);
 }
 
+.bg-color-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
 /* Right Sidebar */
 .sidebar-right {
   width: 330px;
+  min-height: 0;
   background: var(--bg-panel);
   border-left: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  overflow: hidden;
 }
 
 .tabs {
   display: flex;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .tab-btn {
@@ -987,6 +1026,7 @@ body {
 .tab-pane {
   display: none;
   padding: 14px;
+  min-height: 0;
   overflow-y: auto;
   flex: 1;
 }
